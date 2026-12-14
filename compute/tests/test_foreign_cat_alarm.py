@@ -459,12 +459,12 @@ def test_neighbour_visit_loops_alternating_clips_and_stops_when_gone(tmp_path):
     [row] = door.rows()
     assert (row["verdict"], row["cat_id"], row["cat_name"]) == ("neighbour", door.tom, "Tom")
     assert row["ended"] == "gone" and row["end_ts"] is not None
-    # At 10 counted frames a second the takeover net's 20 frames, all foreign, land after
-    # the second second of Tom — the same tick the presence vote's 1 s hold is met. Both
-    # paths are met; the row follows the presence vote, which calls Tom foreign, so it reads
-    # `presence` (20 counted: the whole presence, which is also the net's whole window).
-    assert row["start_ts"] - first_tom_ts <= 2_000
-    assert row["trigger"] == deterrent.TRIGGER_PRESENCE and row["n_counted"] == 20
+    # At 10 counted frames a second the visit vote turns foreign on Tom's 10th frame (0.9 s)
+    # and its 2 s hold is met at the third second's tick, on 30 counted frames: the whole
+    # visit so far. (With the takeover net on, its 20 all-foreign frames started it a tick
+    # earlier; it is off.)
+    assert row["start_ts"] - first_tom_ts <= 3_000
+    assert row["trigger"] == deterrent.TRIGGER_PRESENCE and row["n_counted"] == 30
     assert row["visit_start_ts"] == first_tom_ts
     # Stops 3 s after the last foreign frame, measured to the PREVIOUS pass's frontier —
     # its tick's start — so up to a tick later than the clock would say, plus the tick.
@@ -510,10 +510,10 @@ def test_unknown_cat_sets_it_off(tmp_path):
         door.second(door.stranger())
     [row] = door.rows()
     assert (row["verdict"], row["cat_id"]) == ("unknown", None)
-    # A lone stranger: the presence vote calls it unknown, so the row is the presence's —
-    # nothing within the threshold, so no votes — even though the net was met too.
+    # A lone stranger: the visit vote calls it unknown — nothing within the threshold, so no
+    # votes — and its 2 s hold is met at the third second, on 30 counted frames.
     assert row["trigger"] == deterrent.TRIGGER_PRESENCE
-    assert row["distance"] == pytest.approx(0.9) and row["n_votes"] == 0 and row["n_counted"] == 20
+    assert row["distance"] == pytest.approx(0.9) and row["n_votes"] == 0 and row["n_counted"] == 30
 
 
 def test_resident_visit_adds_no_row(tmp_path):
@@ -615,7 +615,7 @@ def test_pi_disabled_is_recorded_once_and_clips_resume_when_reenabled(tmp_path):
 def test_unreachable_pi_is_counted_and_retried_every_pass(tmp_path):
     door = Door(tmp_path)
     door.pi.unreachable = True
-    for _ in range(4):
+    for _ in range(5):                                   # starts at the 3rd s, then 2 more passes
         door.second(door.tom_at())
     row = door.rows()[0]
     assert row["clips_failed"] >= 3 and "connection refused" in row["last_error"]
@@ -769,9 +769,22 @@ def test_a_resident_presence_with_a_lookalike_window_does_not_start(tmp_path):
     assert door.rows() == []
 
 
-def test_a_stranger_tailgating_a_resident_is_caught_by_the_takeover_net(tmp_path):
+def test_a_stranger_tailgating_a_resident_writes_no_row_with_the_net_off(tmp_path):
+    # The shipped default and its accepted cost: the visit vote hands the stranger's frames
+    # to Mittens, and with the takeover net off nothing else looks at them.
+    assert deterrent.ALARM_TAKEOVER_ENABLED is False
+    door = Door(tmp_path)
+    for _ in range(15):
+        door.second(door.mittens_at())
+    for _ in range(8):
+        door.second(door.stranger())
+    assert door.rows() == []
+
+
+def test_a_stranger_tailgating_a_resident_is_caught_when_the_net_is_on(tmp_path, monkeypatch):
     # Mittens in first, a stranger straight behind her in the same presence: the presence
     # vote hands the stranger's frames to Mittens, the takeover net does not.
+    monkeypatch.setattr(deterrent, "ALARM_TAKEOVER_ENABLED", True)
     door = Door(tmp_path)
     for _ in range(15):
         door.second(door.mittens_at())                   # 150 Mittens frames
@@ -966,11 +979,16 @@ def test_a_visit_longer_than_the_lookback_records_its_true_start(tmp_path):
     # Mittens is at the door for longer than the vote's two-minute floor before Tom takes
     # over in the same visit: the once-a-second read stops at that floor, so the row's
     # visit start has to come from the unbounded walk — her first frame, not the floor.
+    # With the takeover net off, Tom starts it only once he outvotes her within the
+    # sliding two minutes: past 60 s of him, plus the hold.
     door = Door(tmp_path)
     first = door.now
     for _ in range(int(deterrent.ALARM_PRESENCE_MAX_S) + 10):
         door.second(door.mittens_at())
     assert door.rows() == []
+    for _ in range(58):
+        door.second(door.tom_at())
+    assert door.rows() == []                             # 58 s of Tom: she still leads
     for _ in range(8):
         door.second(door.tom_at())
     [row] = door.rows()

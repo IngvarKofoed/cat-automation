@@ -7,9 +7,10 @@ the feed walk, the counted-frame read, the attribution and both rules run as the
 the compute PC. Scenarios are built so each answer is known in advance: a resident sitting
 still whose next frames a lookalike leads (the shipped rule only: its 5 s presence restarts,
 the new rule votes over the bridged visit), a resident whose first 1.5 s a lookalike leads
-(the shipped 1 s hold only), a neighbour (both), a stranger tailgating a resident (both, by
-the takeover net), a plain resident visit (neither), and a short neighbour visit the new
-rule decides only after it ended — an added miss the report must surface rather than swallow.
+(the shipped 1 s hold only), a neighbour (both), a stranger tailgating a resident (the frozen
+baseline only, by its takeover net — the new rule ships with the net off), a plain resident
+visit (neither), and a short neighbour visit the new rule decides only after it ended — an
+added miss the report must surface rather than swallow.
 The store saves NO bridge start date: the replay bridges regardless.
 """
 from __future__ import annotations
@@ -119,14 +120,14 @@ def test_the_scenario_reads_as_designed(tmp_path):
     for phase in alarm_replay.PHASES_MS:
         today, new = report.alarmed("today", phase), report.alarmed("new", phase)
         assert set(today) == {a, s_, b, c}, phase   # the sit and the 1.5 s lead fire the shipped rule
-        assert set(new) == {b, c}, phase            # ... but not the bridged, 2 s-held vote
-        # A lone neighbour meets both paths on one tick; the row follows the visit vote.
+        # ... but not the bridged, 2 s-held vote; and the tailgate C only through the
+        # baseline's own takeover net, which the new rule has switched off.
+        assert set(new) == {b}, phase
         assert new[b].decision.trigger == deterrent.TRIGGER_PRESENCE
-        # Never earlier than the shipped rule (here the takeover net meets both on one tick).
+        # Never earlier than the shipped rule (its 1 s hold, or its net, starts sooner).
         assert new[b].at_ms >= today[b].at_ms, phase
-        # The tailgate: the presence names Mittens, so the net overrode the vote.
-        assert new[c].decision.trigger == deterrent.TRIGGER_TAKEOVER
-        assert new[c].decision.verdict == "unknown"
+        # C's card is ours (the stranger is beyond the threshold), so losing it is not an
+        # "added miss": the report shows it only as one fewer alarm on ours.
         assert report.added_misses(phase) == []
         assert not [s for s in report.starts if s.visit is not None and not s.in_view]
         assert not [s for s in report.starts if s.visit is None]
@@ -227,9 +228,9 @@ def test_main_exits_non_zero_on_a_refusal_and_prints_on_success(tmp_path, capsys
     out = capsys.readouterr().out
     assert f"Model {door.model_id}" in out and "Added misses" in out
     assert "phase 0.0 s: none" in out and "phase 0.5 s: none" in out
-    assert "takeover" in out
-    # The trigger tally: the lone neighbour's start reads presence, the tailgate takeover.
-    assert "phase 0.0 s: neighbour 1/0; ours 0/1" in out
+    # The trigger tally, whole line: the lone neighbour's start reads presence, and with the
+    # net off the tailgate has no start at all — no `ours` entry in either form.
+    assert "  phase 0.0 s: neighbour 1/0\n" in out
 
 
 # =====================================================================================

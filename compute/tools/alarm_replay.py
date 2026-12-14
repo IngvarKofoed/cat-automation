@@ -8,12 +8,15 @@ docs/specs/2026-11-10-one-visit-for-feed-and-alarm.md).
 It replays two rules over one continuous timeline of COUNTED frames (``Store.alarm_frames``
 under the active model) at 1 s ticks, at two tick phases, with no processing delay:
 
-- **today** — the shipped presence rule, frozen here as the baseline: the counted frames
+- **today** — the EARLIER presence rule (live before the one-visit change; not what runs
+  now), frozen here as the baseline, takeover net on: the counted frames
   after the last gap over 5 s, reaching back 2 minutes, voted foreign by
   ``Store._aggregate_identity`` and held 1 s of camera time, plus the takeover net;
 - **new** — ``deterrent.start_decision``, the very function the live worker calls: the
   same vote over the household VISIT so far (bridged, as the feed's), held
-  ``ALARM_HOLD_S``.
+  ``ALARM_HOLD_S``, with its takeover net as shipped (``ALARM_TAKEOVER_ENABLED``, off).
+  A tailgate's card is ours, so a catch the net would have made shows only as one fewer
+  alarm on ours, never as an added miss.
 
 Visits are the feed's, bridged across the WHOLE range regardless of the saved bridge start
 date (``bridge_since_ms=0``): the replay simulates and stores nothing, so there is no past
@@ -539,7 +542,8 @@ def print_report(report: Report) -> None:
     print()
 
     # What the new rule's rows would read: `takeover` only where the net overrode a vote that
-    # did not call the cat foreign, so a lone neighbour should read `presence`.
+    # did not call the cat foreign, so a lone neighbour should read `presence` — and with the
+    # net shipped off, every start does.
     print("New rule's recorded trigger, by the card of the visit it went to (presence / takeover):")
     for phase in PHASES_MS:
         tally: "dict[str, list[int]]" = {}

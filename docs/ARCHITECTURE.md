@@ -417,8 +417,8 @@ which while the switch is On ticks at a fixed 1 s:
   frame has been processed: the tick's own start when its pass caught up (the pass read the
   newest frame when it began, so frames arriving while it ran are unchecked), else the last
   frame processed. Every frame still to come lies after it, so a visit whose newest counted
-  frame is over 5 s behind it is stale even while the pass is behind. Two paths;
-  either one met starts it:
+  frame is over 5 s behind it is stale even while the pass is behind. One path starts it,
+  the visit vote; a second, the takeover net, is built but **switched off**:
   - *Visit vote.* The feed's `_aggregate_identity` over the counted frames of the cat's
     **visit so far** — the household visit the feed shows, bridged across a cat sitting
     still (`Store.visit_start`), reaching back at most 2 minutes — calls it foreign (a named
@@ -426,13 +426,17 @@ which while the switch is On ticks at a fixed 1 s:
     foreign for **2 s** of checked camera time. A long resident visit therefore gets no
     fresh draw every second, a sit no fresh start, and a lookalike leading a visit's first
     second and a half (a resident under IR) no alarm.
-  - *Takeover net.* ≥ 20 counted frames in the 5 s up to the newest, ≥ 90% of them
-    foreign by the stop rule's own test; starts at once. It catches a stranger following
-    one of ours into the same visit, whose frames the visit vote would hand to the
-    resident; it never names a resident as its target.
-  The row records the visit vote (stored as `presence`) whenever it calls the cat foreign at that tick — a lone
-  neighbour at ~10 fps meets both paths at once — and `takeover` only when the net started
-  an alarm the vote would not have. Neither counts frames received before the previous alarm ended — a floor seeded from the
+  - *Takeover net* (**off**, `ALARM_TAKEOVER_ENABLED`). ≥ 20 counted frames in the 5 s up
+    to the newest, ≥ 90% of them foreign by the stop rule's own test; starts at once. Meant
+    to catch a stranger following one of ours into the same visit, whose frames the visit
+    vote would hand to the resident. Switched off because it cannot tell a stranger arriving
+    from a resident the gallery misnames for 5 s — Sultan sitting hunched reads Store Jihn —
+    and over 23 Nov–14 Dec it started 4 alarms, none a clear catch. So a stranger who follows
+    one of ours in and leaves before outvoting it is not alarmed, and a lone neighbour's
+    alarm starts up to ~2 s later than the net used to start it.
+  The row records the visit vote (stored as `presence`); `takeover` marks a start the net made
+  that the vote would not have, and appears only on rows from before it was switched off.
+  The vote does not count frames received before the previous alarm ended — a floor seeded from the
   log at start-up, so a restart cannot recount the last stranger. An **uncalibrated**
   gallery never starts one. Frames the step skipped (switched On or restarted mid-visit, or
   lagging the camera by over 5 s) are absent from the vote — an accepted limit. A missed
@@ -571,7 +575,8 @@ Core entities (storage-agnostic):
   `timestamp`, triggering intent/event. **Real for sound** (the `actions` table): one
   row per alarm episode (`on`) or test play (`test`) — start/end time, clips played and
   failed, the verdict (`neighbour` + cat, `unknown`, or `test`), whether the takeover net
-  overrode the presence vote (`trigger`: `takeover`, else `presence`; NULL on older rows) and
+  overrode the presence vote (`trigger`: `takeover`, else `presence`; NULL on older rows;
+  only `presence` since the net was switched off) and
   the evidence of the recorded verdict (counted frames, the winner's votes — a takeover's
   foreign frames — and the distance), the model
   version and threshold,

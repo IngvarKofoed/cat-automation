@@ -12,3 +12,8 @@ is not a record of anything; `docs/changelog/` is. A line you add here is read a
   handler takes Space for playback on any focused button and prevents the default, so a
   keyboard user can only press Read more, Yes or Label later with Enter. Surfaced by
   `2026-11-16-player-alarm-row-one-line`.
+- **A long sit by Sultan still flips the alarm's visit vote** — model 7 names him Store Jihn while
+  he sits hunched, and a 7 s sit outnumbered his walking frames on 23 Nov 18:41, so the alarm
+  sounded at him through the vote itself. Fix by labelling his sits and rebuilding, or by not
+  counting a still cat's near-identical frames as many votes. Surfaced by
+  `2026-12-14-alarm-takeover-net-off`.

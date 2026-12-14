@@ -10,8 +10,9 @@ holds the rules and the episode state:
 - **Start** — ``start_decision``, a pure function the worker and the read-only replay tool
   (``compute.tools.alarm_replay``) both call. Every window is measured in CAMERA time, from
   the newest counted frame's ``recv_ts``, and every absence up to the processing FRONTIER —
-  the ``recv_ts`` through which every stored frame has been processed. Two paths; either one
-  met starts it:
+  the ``recv_ts`` through which every stored frame has been processed. One path starts it,
+  the visit vote; a second, the takeover net, is built but switched OFF
+  (``ALARM_TAKEOVER_ENABLED``):
 
   - *Visit vote*: ``Store._aggregate_identity`` (the feed's own voter) over the counted
     frames of the household visit so far — the visit the feed shows, which bridges a cat
@@ -19,16 +20,20 @@ holds the rules and the episode state:
     has called them foreign (a named non-resident won, or nothing came within the
     threshold), with at least ``DETER_MIN_FRAMES`` frames, for ``ALARM_HOLD_S`` of checked
     camera time straight.
-  - *Takeover*: in the ``DETER_WINDOW_S`` up to the newest counted frame there are at least
-    ``ALARM_TAKEOVER_MIN_FRAMES`` counted frames and at least ``ALARM_TAKEOVER_SHARE`` of
-    them are foreign by ``is_foreign``. Starts at once. It catches a stranger following one
-    of our cats into the same visit, whose frames the visit vote hands to the resident.
+  - *Takeover* (off): in the ``DETER_WINDOW_S`` up to the newest counted frame there are at
+    least ``ALARM_TAKEOVER_MIN_FRAMES`` counted frames and at least ``ALARM_TAKEOVER_SHARE``
+    of them are foreign by ``is_foreign``. Starts at once. Meant to catch a stranger following
+    one of our cats into the same visit, whose frames the visit vote hands to the resident;
+    switched off because it also fires on a resident the gallery misnames for 5 s (Sultan
+    sitting hunched reads Store Jihn), so with it off that tailgate goes unalarmed.
 
   The row records the visit vote (``trigger`` = ``presence``, the stored value kept so the
   log's history does not split) whenever it calls the cat foreign at that tick, and
-  ``takeover`` only when the net started an alarm the vote would not have.
+  ``takeover`` only when the net started an alarm the vote would not have — so, with the net
+  off, every new row reads ``presence``.
 
-  Neither reaches back past the previous alarm's end (seeded from the log at start-up, so a
+  The vote (and the net, when on) never reaches back past the previous alarm's end (seeded
+  from the log at start-up, so a
   restart cannot recount the last episode's stranger). An uncalibrated gallery (NULL
   threshold) never starts one — there every cat reads *unknown*, so every resident would
   trip it.
@@ -78,8 +83,15 @@ ALARM_PRESENCE_MAX_S = 120.0
 # neighbour-card alarm kept about 1 s later. A 50-60% vote share also removed them but
 # dropped neighbour alarms whose truth is unknown.
 ALARM_HOLD_S = 2.0
-# The takeover net: at least this many counted frames in the last DETER_WINDOW_S, and at
-# least this share of them foreign.
+# The takeover net is OFF: only the visit vote starts an alarm. Over 23 Nov-14 Dec it started
+# 4 alarms and none was a clear catch — twice Sultan sitting hunched (model 7 names him Store
+# Jihn there, so 5 s of a sitting resident read 100% foreign), once a leaf, once a visit split
+# 50/50 between Sultan and Store Sultan. The price: a stranger who follows one of ours in and
+# leaves before outvoting it is not alarmed. Kept switchable rather than deleted, so it can be
+# turned back on if a real tailgate is ever confirmed.
+ALARM_TAKEOVER_ENABLED = False
+# The takeover net, when enabled: at least this many counted frames in the last
+# DETER_WINDOW_S, and at least this share of them foreign.
 ALARM_TAKEOVER_MIN_FRAMES = 20
 ALARM_TAKEOVER_SHARE = 0.9
 # What an alarm's row records (`actions.trigger`): `takeover` only when the net started an
@@ -275,10 +287,13 @@ def start_decision(
     - **Stale**: ``eff − newest > DETER_WINDOW_S`` — nothing still to come can continue the
       visit's counted frames, so nobody is present.
 
-    Then both paths are evaluated, and it starts when EITHER is met:
+    Then both paths are evaluated, and it starts when EITHER is met — with the net off, that
+    is the visit vote alone:
 
-    - **Takeover**: ≥ ``ALARM_TAKEOVER_MIN_FRAMES`` frames in ``[newest − DETER_WINDOW_S,
-      newest]``, ≥ ``ALARM_TAKEOVER_SHARE`` of them foreign by ``is_foreign``. No hold.
+    - **Takeover** — only while ``ALARM_TAKEOVER_ENABLED``, which is off, so today the visit
+      vote alone starts an alarm: ≥ ``ALARM_TAKEOVER_MIN_FRAMES`` frames in
+      ``[newest − DETER_WINDOW_S, newest]``, ≥ ``ALARM_TAKEOVER_SHARE`` of them foreign by
+      ``is_foreign``. No hold.
     - **Visit vote**: the frames at or after ``visit_start_ts`` — the visit so far. Its last
       prefix must be foreign (a prefix is foreign at ≥ ``DETER_MIN_FRAMES`` frames with a
       foreign winner), and ``t0`` — the frame ending the SHORTEST prefix of the unbroken run
@@ -288,7 +303,8 @@ def start_decision(
       while a pass that has not checked the frames past the turn cannot meet it.
 
     What is RECORDED follows the visit vote, never the order the paths were checked in —
-    a lone neighbour at ~10 fps, or any lagging pass, meets both on one tick:
+    with the net on, a lone neighbour at ~10 fps, or any lagging pass, meets both on one
+    tick; with it off, every start is the vote's and reads ``presence``:
 
     - the visit's last prefix is foreign → ``presence``, with the verdict and evidence of
       ``_aggregate_identity`` over the visit so far, even when only the net was met because
@@ -317,7 +333,7 @@ def start_decision(
     window = frames[i:]
     foreign: "list[tuple[int, int, int, float]]" = []
     takeover_met = False
-    if len(window) >= ALARM_TAKEOVER_MIN_FRAMES:
+    if ALARM_TAKEOVER_ENABLED and len(window) >= ALARM_TAKEOVER_MIN_FRAMES:
         foreign = [f for f in window if is_foreign(f[2], f[3], threshold, residents)]
         takeover_met = len(foreign) / len(window) >= ALARM_TAKEOVER_SHARE
 

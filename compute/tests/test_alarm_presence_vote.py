@@ -5,7 +5,9 @@ its vote moved onto the household visit by docs/specs/2026-11-10-one-visit-for-f
 it — so its edges are pinned here directly on synthetic counted frames, with no store and
 no worker: the prefix tallies against the feed's own voter, the 2 s camera-time hold measured
 to the frontier, the staleness check, the visit bound (``visit_start_ts``), the 2-minute
-lookback, the floor, and the takeover net's thresholds and verdict.
+lookback, the floor, and the takeover net's thresholds and verdict. The net ships switched
+OFF (``ALARM_TAKEOVER_ENABLED``), so its own tests switch it on with ``net_on``, and two
+pin what the default does: a tailgate and a misnamed sitting resident both start nothing.
 """
 from __future__ import annotations
 
@@ -298,6 +300,12 @@ def test_frames_before_the_floor_are_not_voted():
 # =====================================================================================
 
 
+@pytest.fixture
+def net_on(monkeypatch):
+    """The net is shipped off; these tests pin how it behaves when switched back on."""
+    monkeypatch.setattr(deterrent, "ALARM_TAKEOVER_ENABLED", True)
+
+
 def _tailgate(n_resident_window, n_foreign, foreign=(REX, FAR)):
     """A long resident presence, then a tail spread over the whole last 5 s — so the net's
     window holds exactly the tail: ``n_resident_window`` Mittens frames, then foreign."""
@@ -312,6 +320,7 @@ def _tailgate(n_resident_window, n_foreign, foreign=(REX, FAR)):
     return lead + tail
 
 
+@pytest.mark.usefixtures("net_on")
 def test_takeover_fires_at_ninety_percent_of_twenty():
     fr = _tailgate(2, 18)                                  # exactly 0.9, 20 frames
     d = decide(fr)
@@ -320,6 +329,7 @@ def test_takeover_fires_at_ninety_percent_of_twenty():
     assert d.distance == FAR and (d.frame_id, d.frame_recv_ts) == fr[-1][:2]
 
 
+@pytest.mark.usefixtures("net_on")
 def test_takeover_below_the_share_or_the_count_does_not_fire():
     assert decide(_tailgate(3, 17)) is None                # 0.85
     # 19 foreign frames in a fresh visit: never the net, only the held visit vote.
@@ -330,6 +340,7 @@ def test_takeover_below_the_share_or_the_count_does_not_fire():
     assert d is not None and d.trigger == TRIGGER_PRESENCE
 
 
+@pytest.mark.usefixtures("net_on")
 def test_takeover_window_is_the_five_seconds_up_to_the_newest_frame():
     # 19 foreign frames in the last 5 s, a 20th just outside it: no takeover. The resident
     # visit before them keeps the visit vote on Mittens.
@@ -340,12 +351,14 @@ def test_takeover_window_is_the_five_seconds_up_to_the_newest_frame():
     assert decide(lead + tail) is None
 
 
+@pytest.mark.usefixtures("net_on")
 def test_takeover_names_a_neighbour_when_the_window_votes_one():
     d = decide(_tailgate(0, 25, foreign=(TOM, NEAR)))
     assert d is not None and d.trigger == TRIGGER_TAKEOVER
     assert (d.verdict, d.cat_id, d.cat_name, d.n_votes) == ("neighbour", TOM, "Tom", 25)
 
 
+@pytest.mark.usefixtures("net_on")
 def test_takeover_never_names_a_resident_as_its_target():
     # 18 strangers beyond the threshold, 2 Mittens within it: the window's vote names
     # Mittens (the only below-threshold cat), yet 90% of it is foreign. The record says
@@ -358,6 +371,7 @@ def test_takeover_never_names_a_resident_as_its_target():
     assert d.trigger == TRIGGER_TAKEOVER and (d.verdict, d.cat_id, d.cat_name) == ("unknown", None, None)
 
 
+@pytest.mark.usefixtures("net_on")
 def test_a_lone_neighbour_meeting_both_paths_is_recorded_as_presence():
     # 10 fps of Tom: on the tick his 20th frame lands, the net (20, all foreign) is met and
     # the visit vote has called him foreign since his 10th — its 2 s hold still running.
@@ -370,6 +384,7 @@ def test_a_lone_neighbour_meeting_both_paths_is_recorded_as_presence():
     assert (d.verdict, d.cat_id, d.n_counted, d.n_votes) == ("neighbour", TOM, 20, 20)
 
 
+@pytest.mark.usefixtures("net_on")
 def test_net_met_before_the_hold_starts_now_but_records_the_presence_vote():
     # Mittens 30 frames over 12 s, then Tom 31 frames spread over the last 4.8 s: the net's
     # window is all Tom (met), and the presence vote turns foreign on Tom's 31st frame — the
@@ -390,9 +405,32 @@ def test_net_met_before_the_hold_starts_now_but_records_the_presence_vote():
     assert (d.verdict, d.cat_id, d.n_counted, d.n_votes) == ("neighbour", TOM, 30, 30)
 
 
+@pytest.mark.usefixtures("net_on")
 def test_takeover_is_also_stale_checked():
     fr = _tailgate(0, 25)
     assert decide(fr, now=fr[-1][1] + 5_001, caught_up=True) is None
+
+
+def test_the_net_is_off_so_a_tailgate_starts_nothing():
+    # The shipped default. The same tailgate the net catches above writes no alarm: the
+    # visit vote names Mittens, the only cat within the threshold. The accepted cost.
+    assert deterrent.ALARM_TAKEOVER_ENABLED is False
+    fr = _tailgate(0, 25)
+    assert all(decide(fr[: k + 1]) is None for k in range(len(fr)))
+
+
+def test_a_resident_misnamed_for_six_seconds_starts_nothing_with_the_net_off(monkeypatch):
+    # Why the net is off (23 Nov-14 Dec): Sultan walking reads as himself, then sitting
+    # hunched reads as a neighbour, confidently, for several seconds. The visit vote, like
+    # the card, stays his; only the net's last-5-s window saw a stranger.
+    walk = frames_at([(MITTENS, NEAR)] * 100, step=100)                          # 10 s
+    sit = frames_at([(TOM, NEAR)] * 60, start=walk[-1][1] + 100, step=100, first_id=1_000)
+    fr = walk + sit
+    assert prefix_winners([(c, x) for _f, _t, c, x in fr], TH)[-1] == MITTENS
+    assert all(decide(fr[: k + 1]) is None for k in range(len(fr)))
+    monkeypatch.setattr(deterrent, "ALARM_TAKEOVER_ENABLED", True)
+    d = decide(fr)                                                               # what sounded
+    assert d is not None and d.trigger == TRIGGER_TAKEOVER and d.cat_id == TOM
 
 
 def test_constants_are_the_spec_values():
@@ -401,4 +439,5 @@ def test_constants_are_the_spec_values():
     assert deterrent.ALARM_PRESENCE_MAX_S == 120.0
     assert deterrent.ALARM_HOLD_S == 2.0
     assert (deterrent.ALARM_TAKEOVER_MIN_FRAMES, deterrent.ALARM_TAKEOVER_SHARE) == (20, 0.9)
+    assert deterrent.ALARM_TAKEOVER_ENABLED is False
     assert deterrent.DETER_MIN_FRAMES == 10

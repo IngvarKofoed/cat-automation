@@ -114,14 +114,19 @@ def player(sounds_dir, runner):
 def test_shipped_clips_are_16bit_pcm_and_listed():
     # The decision: 16-bit PCM 44.1 kHz stereo, so any device ALSA can open plays them.
     # A float WAV is not even readable by `wave`, so it would silently drop off the list.
-    for name in ("alarm1", "alarm2"):
+    # alarm1-2 are the original alarm sounds, alarm3-6 dog barks (converted from 16-bit,
+    # 32-bit float and 24-bit sources).
+    names = {f"alarm{i}" for i in range(1, 7)}
+    for name in names:
         with wave.open(str(SOUNDS_DIR / f"{name}.wav"), "rb") as w:
             assert (w.getsampwidth(), w.getframerate(), w.getnchannels()) == (2, 44100, 2)
     p = SoundPlayer(runner=FakeRunner())
     durations = {s["name"]: s["duration_s"] for s in p.status()["sounds"]}
-    assert set(durations) == {"alarm1", "alarm2"}
+    assert set(durations) == names
     # alarm2 is the longest: "at most 6.5 s" is what bounds a crashed compute's tail.
-    assert 2.0 < durations["alarm1"] < 3.0 and 6.0 < durations["alarm2"] <= 6.5
+    assert 6.0 < durations["alarm2"] <= 6.5 and max(durations, key=durations.get) == "alarm2"
+    # The three shortest, which the compute opens every episode with (OPENING_CLIPS).
+    assert set(sorted(durations, key=durations.get)[:3]) == {"alarm4", "alarm5", "alarm6"}
 
 
 # --- the player ----------------------------------------------------------------------

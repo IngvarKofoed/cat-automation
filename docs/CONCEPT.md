@@ -145,8 +145,10 @@ built (see *Status & phasing*).
 ### 4. Deterrence (sound)
 
 When a foreign cat is at the door — a named neighbour, or a cat the system cannot
-name — the system plays a loud alarm through the Pi's speaker, alternating two
-clips, for **as long as the cat is present**, and stops once it has been gone a few
+name — the system plays a loud alarm through the Pi's speaker, a random sequence of
+alarm sounds and dog barks that never plays one twice running and always opens with one
+of the three shortest, for **as long as the cat
+is present**, and stops once it has been gone a few
 seconds. It decides during the visit, not after, so the noise lands while the cat is
 still there. A cat it *recognises* as one of ours never starts it or keeps it going —
 but a resident it fails to recognise (a bad angle, the dark) reads as an unknown cat,

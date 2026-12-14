@@ -40,8 +40,9 @@ holds the rules and the episode state:
 - **Gone** — no *foreign* counted frame in the ``ALARM_GONE_S`` before the previous pass's
   frontier, once that pass caught up. A frame that matches a resident within the threshold
   never prolongs the alarm, so a resident following a stranger in stops the noise.
-- **The loop** — the Pi plays one clip per call; this asks for the next (``alarm1``,
-  ``alarm2``, alternating) once the previous one is due to end. If the compute dies, the
+- **The loop** — the Pi plays one clip per call; this asks for the next once the previous
+  one is due to end. An episode plays ``CLIPS`` in a random order, reshuffled each round,
+  and always opens with one of ``OPENING_CLIPS``, the three shortest. If the compute dies, the
   clip in progress finishes and the Pi goes quiet: fail-safe by construction.
 
 A *counted* frame is what ``Store.alarm_frames`` returns: a ``yolo-serial`` cat box at or
@@ -54,6 +55,7 @@ plays write a ``test`` row the same way, so the log proves the compute → Pi pa
 from __future__ import annotations
 
 import logging
+import random
 import threading
 from dataclasses import dataclass
 
@@ -108,8 +110,15 @@ ALARM_TICK_S = 1.0
 # Margin past a clip's reported duration before asking for the next one. `aplay` outlives
 # `duration_s` slightly, so asking at exactly the end would mostly earn a 409.
 CLIP_MARGIN_S = 0.3
-# The playlist, alternated. alarm1 first.
-CLIPS = ("alarm1", "alarm2")
+# The playlist: the WAV stems the Pi ships in edge/actuators/sounds/ — alarm1 and alarm2, the
+# original alarm sounds, and alarm3-6, dog barks (stray dog, triple bark, growl, distant
+# barking). An episode plays them in a random order, every clip once per round and a fresh
+# shuffle each round, never the same clip twice running.
+CLIPS = ("alarm1", "alarm2", "alarm3", "alarm4", "alarm5", "alarm6")
+# An episode always OPENS with one of these, the three shortest of the six (alarm6 1.07 s,
+# alarm5 1.70 s, alarm4 1.80 s; alarm2, the longest, is 6.47 s). A test pins them to the
+# shipped files, so a changed clip that reorders the lengths fails it instead of drifting.
+OPENING_CLIPS = ("alarm4", "alarm5", "alarm6")
 
 # How an episode ended. `interrupted` is written only by the launch-time sweep
 # (`Store.close_open_actions`), for a row a restart left open.
@@ -174,6 +183,26 @@ def play_clip(sound, name: str) -> PlayOutcome:
         return PlayOutcome("disabled", error="sound is disabled on the Pi")
     detail = body.get("error") or "no detail"
     return PlayOutcome("failed", error=f"Pi answered {status}: {detail}")
+
+
+def clip_round(rng: random.Random, last: "str | None") -> "list[str]":
+    """Every clip in ``CLIPS`` once, in a random order.
+
+    An episode's first round (``last`` is ``None``) opens with one of ``OPENING_CLIPS``; a
+    later round opens with anything but ``last``, the clip that just played, so no clip is
+    heard twice running across the seam.
+    """
+    rest = list(CLIPS)
+    rng.shuffle(rest)
+    first = rng.choice([c for c in CLIPS if _may_follow(c, last)])
+    rest.remove(first)
+    return [first] + rest
+
+
+def _may_follow(clip: str, last: "str | None") -> bool:
+    """Whether ``clip`` may be the next one HEARD after ``last`` (``None``: nothing heard yet,
+    so it must be one of ``OPENING_CLIPS``)."""
+    return clip in OPENING_CLIPS if last is None else clip != last
 
 
 def is_foreign(cat_id: int, distance: float, threshold: "float | None", residents: dict) -> bool:
@@ -425,13 +454,16 @@ class Alarm:
     happen outside the lock.
     """
 
-    def __init__(self, store, sound) -> None:
+    def __init__(self, store, sound, rng: "random.Random | None" = None) -> None:
         self._store = store
         self._sound = sound
         self._lock = threading.Lock()
+        # The clip order's randomness; injectable so tests can seed it.
+        self._rng = rng if rng is not None else random.Random()
         # The running episode, or None. Keys: action_id, started_ms, verdict, cat_id,
-        # next_clip (index into CLIPS), next_due_ms, clips_played, clips_failed,
-        # pi_disabled, last_error.
+        # queue (this round's clips still to play, the next first — see clip_round),
+        # last_played (the clip last heard, None until one is), next_due_ms, clips_played,
+        # clips_failed, pi_disabled, last_error.
         self._episode: "dict | None" = None
         # When the previous episode ended. A new start counts only frames received after
         # it: at "gone" the vote can still hold the departed cat's last frames, which would
@@ -572,7 +604,8 @@ class Alarm:
                 "verdict": decision.verdict,
                 "cat_id": decision.cat_id,
                 "cat_name": decision.cat_name,
-                "next_clip": 0,
+                "queue": clip_round(self._rng, None),
+                "last_played": None,
                 "next_due_ms": int(now_ms),
                 "clips_played": 0,
                 "clips_failed": 0,
@@ -639,7 +672,7 @@ class Alarm:
             episode = self._episode
             if episode is None:
                 return
-            name = CLIPS[episode["next_clip"] % len(CLIPS)]
+            name = episode["queue"][0]
         outcome = play_clip(self._sound, name)
         update: dict = {}
         with self._lock:
@@ -647,7 +680,7 @@ class Alarm:
                 return  # ended underneath us (cannot happen on the single worker thread)
             if outcome.status == "played":
                 episode["clips_played"] += 1
-                episode["next_clip"] += 1
+                self._advance(episode, played=True)
                 episode["next_due_ms"] = int(now_ms + (outcome.duration_s + CLIP_MARGIN_S) * 1000)
                 update["clips_played"] = episode["clips_played"]
             elif outcome.status == "busy":
@@ -658,13 +691,37 @@ class Alarm:
                     episode["pi_disabled"] = True
                     update["pi_disabled"] = 1
             else:
+                # Moves on to the next clip rather than retrying this one: a clip the Pi does
+                # not have (404 — a compute updated before the Pi) would otherwise be asked
+                # for every pass and the alarm would never sound.
                 episode["clips_failed"] += 1
+                self._advance(episode, played=False)
                 episode["last_error"] = outcome.error
                 update["clips_failed"] = episode["clips_failed"]
                 update["last_error"] = outcome.error
             action_id = episode["action_id"]
         if update:
             self._store.update_action(action_id, update)
+
+    def _advance(self, episode: dict, played: bool) -> None:
+        """Drop the clip just asked for; deal a fresh round once this one is spent. Caller
+        holds ``_lock``.
+
+        The rules are about what is HEARD, so a failed ask does not count as the last clip:
+        the next one must still differ from the clip last played, and an episode nothing has
+        sounded in yet must still open with one of ``OPENING_CLIPS`` (while any is untried).
+        """
+        name = episode["queue"].pop(0)
+        if played:
+            episode["last_played"] = name
+        last = episode["last_played"]
+        queue = episode["queue"]
+        if not queue:
+            episode["queue"] = clip_round(self._rng, last)
+        elif not played and not _may_follow(queue[0], last):
+            ok = next((i for i, c in enumerate(queue) if _may_follow(c, last)), None)
+            if ok is not None:
+                queue.insert(0, queue.pop(ok))
 
     def _end(self, reason: str, now_ms: int) -> None:
         with self._lock:

@@ -7,8 +7,8 @@ play while sound is disabled here. Looping, and when to stop, are the compute's 
 asks for the next clip once the previous one has ended. That keeps the loop fail-safe by
 construction — if the compute dies, the clip in progress finishes and the Pi goes quiet.
 
-Sounds are the ``*.wav`` files in ``sounds/``, named by their stem (``alarm1``,
-``alarm2``) and listed once at construction. A request names a sound, never a path, so
+Sounds are the ``*.wav`` files in ``sounds/``, named by their stem (``alarm1`` …
+``alarm6``) and listed once at construction — a new clip needs a restart to be heard. A request names a sound, never a path, so
 nothing from a request reaches the filesystem. The shipped clips are 16-bit PCM 44.1 kHz
 stereo, because a HAT's hardware device can reject float or 24-bit formats outright.
 

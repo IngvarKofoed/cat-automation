@@ -503,7 +503,7 @@ class DeterrentModeRequest(BaseModel):
 
 
 class DeterrentTestRequest(BaseModel):
-    """Body of ``POST /api/deterrent/test``: the clip to play now (``alarm1`` / ``alarm2``)."""
+    """Body of ``POST /api/deterrent/test``: the clip to play now (one of ``deterrent.CLIPS``)."""
 
     sound: str
 

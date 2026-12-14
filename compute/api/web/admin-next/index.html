@@ -1063,8 +1063,9 @@
           <button data-mode="on">
             <b>On</b>
             <!-- No <b> in here: the picker styles every b in a button as its block title. -->
-            <span>A named neighbour or an unknown cat at the door loops alarm1 / alarm2 on
-              the Pi until it has been gone 3 s. Any stage.</span>
+            <span>A named neighbour or an unknown cat at the door plays the alarm clips on
+              the Pi in random order, never one twice running, opening with one of the three
+              shortest (alarm4–6), until it has been gone 3 s. Any stage.</span>
           </button>
         </div>
         <p id="alarmModeNote" class="note"></p>
@@ -1072,8 +1073,12 @@
         <div class="wrow"><span class="wk">Gallery</span><span id="alarmGallery" class="note">…</span></div>
         <div class="wrow"><span class="wk">Now</span><span id="alarmNow" class="note">…</span></div>
         <div class="row" style="margin-top:10px">
-          <button id="alarmTest1" data-sound="alarm1">Play alarm1</button>
-          <button id="alarmTest2" data-sound="alarm2">Play alarm2</button>
+          <button data-sound="alarm1">Play alarm1</button>
+          <button data-sound="alarm2">Play alarm2</button>
+          <button data-sound="alarm3" title="Dog: stray dog">Play alarm3</button>
+          <button data-sound="alarm4" title="Dog: triple bark">Play alarm4</button>
+          <button data-sound="alarm5" title="Dog: growl">Play alarm5</button>
+          <button data-sound="alarm6" title="Dog: barking in the distance">Play alarm6</button>
           <span id="alarmTestNote" class="note grow"></span>
         </div>
         <p class="hint">A test plays in either mode — it is deliberate — through the whole
@@ -1191,7 +1196,7 @@
         n.className = 'note bad'; n.textContent = 'Failed: ' + failed.message;
       }
     });
-    const alarmTestBtns = [$('#alarmTest1', view), $('#alarmTest2', view)];
+    const alarmTestBtns = [...$('#alarmCard', view).querySelectorAll('button[data-sound]')];
     alarmTestBtns.forEach(b => b.addEventListener('click', async () => {
       const note = $('#alarmTestNote', view), sound = b.dataset.sound;
       alarmTesting = true; alarmTestBtns.forEach(x => x.disabled = true);

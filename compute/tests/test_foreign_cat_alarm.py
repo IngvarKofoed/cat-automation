@@ -277,14 +277,17 @@ def test_action_columns_are_whitelisted(tmp_path):
 
 
 class FakePi:
-    """The edge speaker: one clip at a time on the simulated clock, 423 while disabled."""
+    """The edge speaker: one clip at a time on the simulated clock, 423 while disabled, 404
+    for a clip it does not ship (``missing``: a Pi not yet updated with new clips)."""
 
-    DURATIONS = {"alarm1": 2.416, "alarm2": 6.472}
+    DURATIONS = {"alarm1": 2.416, "alarm2": 6.472, "alarm3": 2.650, "alarm4": 1.803,
+                 "alarm5": 1.702, "alarm6": 1.068}
 
     def __init__(self, door: "Door") -> None:
         self._door = door
         self.enabled = True
         self.unreachable = False
+        self.missing: "set[str]" = set()
         self.playing_until = 0
         self.plays: "list[tuple[int, str]]" = []     # (sim ms, clip) for every 200
         self.calls: "list[tuple[int, str, int]]" = []  # every request and its status
@@ -296,6 +299,8 @@ class FakePi:
             raise EdgeUnavailable("connection refused")
         if not self.enabled:
             code, body = 423, {"error": "sound is disabled on the Pi"}
+        elif name in self.missing:
+            code, body = 404, {"error": f"unknown sound {name!r}"}
         elif now < self.playing_until:
             code, body = 409, {"error": "still playing"}
         else:
@@ -473,9 +478,12 @@ def test_neighbour_visit_loops_alternating_clips_and_stops_when_gone(tmp_path):
     assert row["frame_live"] is True and door.truth[row["frame_id"]] == door.tom_at()
     assert row["n_counted"] >= deterrent.DETER_MIN_FRAMES and row["n_votes"] == row["n_counted"]
     assert (row["model_version_id"], row["threshold"]) == (door.model_id, THRESHOLD)
-    # alarm1, alarm2, alarm1 ... each requested only once the last was due to end.
+    # A short clip first, then a shuffled round, never one clip twice running; each
+    # requested only once the last was due to end.
     clips = [name for _t, name in door.pi.plays]
-    assert clips[:2] == ["alarm1", "alarm2"] and row["clips_played"] == len(clips)
+    assert len(clips) >= 2 and row["clips_played"] == len(clips)
+    assert clips[0] in deterrent.OPENING_CLIPS
+    assert all(a != b for a, b in zip(clips, clips[1:]))
     assert all(code != 409 for _t, _n, code in door.pi.calls)
     assert row["clips_failed"] == 0 and row["pi_disabled"] is False
     assert door.mgr.alarm_status()["sounding"] is False
@@ -609,7 +617,11 @@ def test_pi_disabled_is_recorded_once_and_clips_resume_when_reenabled(tmp_path):
     assert door.mgr.alarm_status()["episode"]["pi_disabled"] is True
     door.pi.enabled = True
     door.second(door.tom_at())
-    assert [n for _t, n in door.pi.plays] == ["alarm1"]  # the playlist did not advance while refused
+    # The playlist did not advance while refused: the clip that plays is the one it opened
+    # with, asked for on every refused pass.
+    asked = [n for _t, n, _code in door.pi.calls]
+    assert len(set(asked)) == 1 and asked[0] in deterrent.OPENING_CLIPS
+    assert [n for _t, n in door.pi.plays] == [asked[0]]
 
 
 def test_unreachable_pi_is_counted_and_retried_every_pass(tmp_path):
@@ -621,7 +633,30 @@ def test_unreachable_pi_is_counted_and_retried_every_pass(tmp_path):
     assert row["clips_failed"] >= 3 and "connection refused" in row["last_error"]
     door.pi.unreachable = False
     door.second(door.tom_at())
-    assert [n for _t, n in door.pi.plays] == ["alarm1"]
+    # Each failure moved on to the next clip of the round (no name asked twice), and the
+    # first pass the Pi answers plays the clip that pass asked for.
+    asked = [n for _t, n, _code in door.pi.calls]
+    assert asked[0] in deterrent.OPENING_CLIPS and len(set(asked)) == len(asked)
+    assert [n for _t, n in door.pi.plays] == [asked[-1]]
+
+
+def test_a_clip_the_pi_does_not_ship_is_skipped_not_retried(tmp_path):
+    # A compute updated before the Pi asks for dog clips the Pi does not have yet. Each 404
+    # is a failure that moves on, so the episode still reaches the clips the Pi does have.
+    door = Door(tmp_path)
+    door.pi.missing = {"alarm3", "alarm4", "alarm5", "alarm6"}
+    # Seed so the episode opens with alarm6, a clip this Pi lacks: the first ask must 404.
+    import random
+    seed = next(s for s in range(200) if deterrent.clip_round(random.Random(s), None)[0] == "alarm6")
+    door.mgr._alarm._rng.seed(seed)
+    for _ in range(12):
+        door.second(door.tom_at())
+    row = door.rows()[0]
+    played = [n for _t, n in door.pi.plays]
+    assert played and set(played) <= {"alarm1", "alarm2"}
+    assert 1 <= row["clips_failed"] <= 4 and "404" in row["last_error"]
+    missed = [n for _t, n, code in door.pi.calls if code == 404]
+    assert len(set(missed)) == len(missed)              # none asked for twice in its round
 
 
 def test_a_busy_pi_is_retried_not_counted(tmp_path):
@@ -1088,3 +1123,84 @@ def test_an_empty_door_costs_only_the_short_probe(tmp_path):
     door.second()
     window_ms = int(deterrent.DETER_WINDOW_S * 1000)
     assert reads and all(since >= door.now - window_ms - 1_000 for since in reads), reads
+
+
+# =====================================================================================
+#  The playlist
+# =====================================================================================
+
+
+def test_the_playlist_is_the_clips_the_pi_ships_and_opens_with_the_three_shortest():
+    # CLIPS names the WAVs under edge/actuators/sounds/ by stem, and OPENING_CLIPS must be
+    # the three shortest of them, so a replaced clip that reorders the lengths fails here.
+    import wave
+    from pathlib import Path
+
+    sounds = Path(__file__).resolve().parents[2] / "edge" / "actuators" / "sounds"
+    lengths = {}
+    for wav in sounds.glob("*.wav"):
+        with wave.open(str(wav), "rb") as w:
+            lengths[wav.stem] = w.getnframes() / w.getframerate()
+    assert set(lengths) == set(deterrent.CLIPS)
+    assert set(sorted(lengths, key=lengths.get)[:3]) == set(deterrent.OPENING_CLIPS)
+    assert max(lengths.values()) <= 6.5          # a crashed compute's tail stays one short clip
+
+
+def test_clip_round_opens_short_covers_every_clip_and_never_repeats_across_rounds():
+    import random
+
+    openers, seam_starts = set(), set()
+    for seed in range(300):
+        rng = random.Random(seed)
+        first = deterrent.clip_round(rng, None)
+        assert sorted(first) == sorted(deterrent.CLIPS)      # every clip once per round
+        assert first[0] in deterrent.OPENING_CLIPS
+        openers.add(first[0])
+        nxt = deterrent.clip_round(rng, first[-1])
+        assert sorted(nxt) == sorted(deterrent.CLIPS)
+        assert nxt[0] != first[-1]                           # never twice running at the seam
+        seam_starts.add(nxt[0])
+    # Random, not fixed: every short clip opens some episode, and a later round can open
+    # with any clip but the one that just played.
+    assert openers == set(deterrent.OPENING_CLIPS)
+    assert seam_starts == set(deterrent.CLIPS)
+
+
+def test_an_episode_plays_every_clip_once_before_any_repeats(tmp_path):
+    door = Door(tmp_path)
+    door.mgr._alarm._rng.seed(7)                             # any seed: the shape is the test
+    for _ in range(40):
+        door.second(door.tom_at())
+    clips = [n for _t, n in door.pi.plays]
+    assert len(clips) >= len(deterrent.CLIPS) + 1
+    assert sorted(clips[: len(deterrent.CLIPS)]) == sorted(deterrent.CLIPS)
+    assert clips[0] in deterrent.OPENING_CLIPS
+    assert all(a != b for a, b in zip(clips, clips[1:]))
+
+
+def test_a_failed_ask_does_not_count_as_heard():
+    # Opening short and never twice running are about what is HEARD, so a clip the Pi
+    # failed to play must not stand in for the last one played.
+    import random
+
+    class _NoLog:
+        def last_alarm_end(self):
+            return None
+
+    alarm = deterrent.Alarm(_NoLog(), None, rng=random.Random(0))
+    # Nothing heard yet, the opener fails: the next ask is still a short clip.
+    ep = {"queue": ["alarm6", "alarm2", "alarm1", "alarm3", "alarm4", "alarm5"], "last_played": None}
+    alarm._advance(ep, played=False)
+    assert ep["queue"][0] in deterrent.OPENING_CLIPS
+    # alarm3 was heard, then the round's last clip failed: the next round must not open
+    # with alarm3, whatever the shuffle deals.
+    for seed in range(200):
+        alarm._rng.seed(seed)
+        ep = {"queue": ["alarm3", "alarm1"], "last_played": "alarm2"}
+        alarm._advance(ep, played=True)
+        alarm._advance(ep, played=False)
+        assert ep["queue"][0] != "alarm3" and sorted(ep["queue"]) == sorted(deterrent.CLIPS)
+    # Mid-round, a failure between two plays never lines up the clip just heard.
+    ep = {"queue": ["alarm1", "alarm4", "alarm2"], "last_played": "alarm2"}
+    alarm._advance(ep, played=False)
+    assert ep["queue"] == ["alarm4", "alarm2"]

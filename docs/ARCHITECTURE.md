@@ -258,8 +258,10 @@ the compute sequences any loop by asking for the next clip once the last has end
 so a crashed compute leaves at most one clip (≤ 6.5 s) finishing, then silence:
 
 - `GET /api/sound` → `{available, enabled, sounds: [{name, duration_s}], playing,
-  last_error}`. Sounds are the shipped 16-bit PCM WAVs, named by file stem
-  (`alarm1`, `alarm2`); a request names a sound, never a path.
+  last_error}`. Sounds are the shipped 16-bit PCM 44.1 kHz stereo WAVs, named by file
+  stem — `alarm1`, `alarm2` (the original alarm sounds) and `alarm3`–`alarm6` (dog barks);
+  a request names a sound, never a path. `alarm2` (6.47 s) is the longest, which is what
+  bounds the tail above.
 - `POST /api/sound/play {sound}` → `200 {sound, duration_s}` once `aplay` has
   survived a ~0.3 s settle window; `423` while sound is disabled on the Pi; `404`
   unknown name; `409` while the previous clip is still playing (plays never
@@ -370,8 +372,11 @@ which actuators are installed:
 
 - **Door lock:** `DENY_ENTRY` → `lock`, `ALLOW_ENTRY` → `unlock`.
 - **Speaker:** `DETER` → `sound`, **looping while the foreign cat is present**
-  (built — see *The foreign-cat alarm* below): `alarm1`, `alarm2`, alternating,
-  until no foreign frame has been seen for 3 s. No rate limit and no time cap, by
+  (built — see *The foreign-cat alarm* below): all six clips in a random order, every clip
+  once per round and reshuffled each round, never one twice running, always opening with
+  one of the three shortest (`alarm6`, `alarm5`, `alarm4`, 1.1–1.8 s); a failed play moves
+  on to the next clip rather than retrying it, so a clip the Pi lacks cannot silence the
+  alarm. It loops until no foreign frame has been seen for 3 s. No rate limit and no time cap, by
   decision; the switch is what stops a stuck one.
 - **Light:** `DETER` → `light` (as a visual deterrent) and/or as **illumination**
   to help the night camera. Its exact role is a decision (see Open questions).

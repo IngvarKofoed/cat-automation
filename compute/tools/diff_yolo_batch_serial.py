@@ -64,6 +64,7 @@ from compute.collection.store import (  # noqa: E402  (path bootstrap above)
     _VISIT_GAP_MS,
     _VISIT_WINDOW_MS,
     Store,
+    native_relpath,
 )
 
 _BATCHED = "yolo"
@@ -381,7 +382,7 @@ def main() -> None:
         unreadable = 0
         for rows, tag in ((probe_rows, "disagree"), (agree_rows, "agree-sample")):
             for fid, rel_path, yv, sv in rows:
-                dims = _jpeg_dims(os.path.join(media_root, rel_path))
+                dims = _jpeg_dims(os.path.join(media_root, native_relpath(rel_path)))
                 if dims is None:
                     unreadable += 1
                     continue
@@ -540,7 +541,7 @@ def _rerun(conn, media_root, where, wparams, both_from, both_params, limit) -> N
 
     frames = []  # (fid, dims, image, stored_y, stored_ys, stored_s, stored_ss)
     for fid, rel_path, yv, ys, sv, ss in sample:
-        abs_path = os.path.join(media_root, rel_path)
+        abs_path = os.path.join(media_root, native_relpath(rel_path))
         try:
             with open(abs_path, "rb") as fh:
                 buf = fh.read()

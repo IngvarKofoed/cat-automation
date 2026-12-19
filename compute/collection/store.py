@@ -63,6 +63,25 @@ STAGES = (STAGE_TUNING, STAGE_COLLECTING, STAGE_RUNNING)
 _STAGE_KEEPS_ALL = (STAGE_TUNING,)
 
 
+def native_relpath(rel_path: str) -> str:
+    """A stored media/crop relpath rewritten with THIS host's path separator.
+
+    ``frames.path`` and ``dataset_items.crop_path`` are written with the separator of
+    the host that wrote them, and one store is shared by the compute PC's Windows and
+    Linux installs: a Windows-written row reads ``2026-07-28\\18\\x.jpg``, which on
+    Linux is a single filename containing backslashes, not a path. Every join of a
+    stored relpath onto a root goes through here, so a row resolves to its file
+    whichever host wrote it. No stored name contains a literal backslash or slash of
+    its own (dates, hours, ids, geometry descriptors), so the rewrite is lossless.
+    """
+    return rel_path.replace("\\", "/").replace("/", os.sep)
+
+
+def _relpath_key(rel_path: str) -> str:
+    """Separator-independent form of a relpath, for comparing a disk path with a row."""
+    return rel_path.replace("\\", "/")
+
+
 def _recv_ts_from_relpath(rel_path: str) -> "int | None":
     """Recover ``recv_ts`` from a media relpath, or ``None`` if it doesn't parse.
 
@@ -1203,7 +1222,7 @@ class Store:
         leak; keeping the DB and byte total consistent matters more.
         """
         try:
-            os.remove(os.path.join(self._media_root, rel_path))
+            os.remove(os.path.join(self._media_root, native_relpath(rel_path)))
         except OSError:
             pass
 
@@ -1323,7 +1342,7 @@ class Store:
             ).fetchone()
         if row is None:
             return None
-        return os.path.join(self._media_root, row[0])
+        return os.path.join(self._media_root, native_relpath(row[0]))
 
     def span_frame_paths(self, start_id: int, end_id: int) -> "list[tuple[int, int, str]]":
         """``(id, recv_ts, absolute_jpeg_path)`` for every frame row in ``[start_id, end_id]``,
@@ -1346,7 +1365,7 @@ class Store:
                 (int(start_id), int(end_id)),
             ).fetchall()
         root = os.path.abspath(self._media_root)
-        return [(int(fid), int(ts), os.path.join(root, path)) for fid, ts, path in rows]
+        return [(int(fid), int(ts), os.path.join(root, native_relpath(path))) for fid, ts, path in rows]
 
     def frame_sources(self, frame_ids: "list[int]") -> "dict[int, tuple[int, str]]":
         """``{frame_id: (recv_ts, absolute_jpeg_path)}`` for the ids that are LIVE rows.
@@ -1374,7 +1393,7 @@ class Store:
                     "SELECT id, recv_ts, path FROM frames WHERE id IN (" + placeholders + ")",
                     chunk,
                 ).fetchall():
-                    out[int(fid)] = (int(recv_ts), os.path.join(self._media_root, path))
+                    out[int(fid)] = (int(recv_ts), os.path.join(self._media_root, native_relpath(path)))
         return out
 
     @property
@@ -2151,7 +2170,35 @@ class Store:
                     continue
                 yield os.path.relpath(os.path.join(dirpath, name), root)
 
-    def delete_orphan_batch(self, rel_paths: "list[str]") -> dict:
+    def _frame_row_references_locked(self, rel: str, confirm: bool) -> bool:
+        """Whether some ``frames`` row names the media file ``rel`` (a disk relpath). Lock held.
+
+        Separator-independent: a row written on Windows stores ``a\\b\\c.jpg`` and one
+        written on Linux ``a/b/c.jpg``, while ``rel`` comes from walking the disk with
+        THIS host's separator. Comparing raw strings made every Windows-written row look
+        absent on Linux, and the launch sweep deleted live frames as "orphans"
+        (2026-12-19-store-paths-any-separator).
+
+        The ``recv_ts`` index narrows the candidates (entry 307); the paths are then
+        compared by ``_relpath_key``. With ``confirm`` a negative is re-checked with the
+        unindexed path equality in both separator forms (entry 312), so a filename that
+        parses to a wrong millisecond degrades to slow, never to a deletion.
+        """
+        key = _relpath_key(rel)
+        recv_ts = _recv_ts_from_relpath(rel)
+        if recv_ts is not None:
+            for (path,) in self._conn.execute(
+                "SELECT path FROM frames WHERE recv_ts = ?", (recv_ts,)
+            ):
+                if _relpath_key(path) == key:
+                    return True
+            if not confirm:
+                return False
+        return self._conn.execute(
+            "SELECT 1 FROM frames WHERE path IN (?, ?)", (key, key.replace("/", "\\"))
+        ).fetchone() is not None
+
+    def delete_orphan_batch(self, rel_paths: "list[str]", max_delete: "int | None" = None) -> dict:
         """Delete the media files in ``rel_paths`` that have NO ``frames`` row; one lock hold.
 
         Returns ``{"deleted", "bytes"}``. The orphan-sweep primitive (changelog-42
@@ -2177,32 +2224,31 @@ class Store:
         A filename that does NOT parse falls back to the slow scan rather than being
         assumed orphaned: correctness must not depend on the naming convention holding
         (a file written by an older scheme is still not garbage).
+
+        ``max_delete`` is a circuit breaker: when this batch holds MORE orphans than that,
+        nothing is deleted and the result carries ``refused`` (the orphan count). Orphans
+        exist only after a crash, a handful at a time, so a batch full of them means the
+        probe is wrong, not that the disk is full of garbage.
         """
         if not rel_paths:
             return {"deleted": 0, "bytes": 0}
         uniq = list(dict.fromkeys(rel_paths))
         deleted, freed = 0, 0
         with self._lock:
-            for rel in uniq:
-                recv_ts = _recv_ts_from_relpath(rel)
-                row = None
-                if recv_ts is not None:
-                    row = self._conn.execute(
-                        "SELECT 1 FROM frames WHERE recv_ts = ? AND path = ?", (recv_ts, rel)
-                    ).fetchone()
-                if row is None:
-                    # CONFIRM a negative with the unindexed equality before deleting. The fast
-                    # probe's correctness rests on the filename parse, and this call REMOVES A
-                    # FILE — so a parse that ever returned a wrong-but-plausible millisecond
-                    # would find no row and destroy a live frame. The scan is the expensive
-                    # form, but it only runs for candidates that already look orphaned (rare —
-                    # orphans exist only after a crash), so the cost stays off the common path
-                    # while a mis-parse degrades to slow instead of to data loss.
-                    row = self._conn.execute(
-                        "SELECT 1 FROM frames WHERE path = ?", (rel,)
-                    ).fetchone()
-                if row is not None:
-                    continue  # a live frame's file — never an orphan
+            # Indexed probe first, so the breaker trips BEFORE any slow confirm scan: an
+            # unconfirmed candidate can only be a false orphan, and refusing deletes nothing.
+            # A file already gone is not counted: the walk holds no lock, so eviction or a
+            # purge may have removed row and file since it was listed, and those must not
+            # trip the breaker as "orphans".
+            candidates = [
+                r for r in uniq
+                if not self._frame_row_references_locked(r, confirm=False)
+                and os.path.lexists(os.path.join(self._media_root, r))
+            ]
+            if max_delete is not None and len(candidates) > max_delete:
+                return {"deleted": 0, "bytes": 0, "refused": len(candidates)}
+            orphans = [r for r in candidates if not self._frame_row_references_locked(r, confirm=True)]
+            for rel in orphans:
                 abs_path = os.path.join(self._media_root, rel)
                 try:
                     size = os.path.getsize(abs_path)
@@ -2240,17 +2286,7 @@ class Store:
             missing: "list[str]" = []
             with self._lock:
                 for rel in uniq:
-                    recv_ts = _recv_ts_from_relpath(rel)
-                    if recv_ts is None:
-                        row = self._conn.execute(
-                            "SELECT 1 FROM frames WHERE path = ?", (rel,)
-                        ).fetchone()
-                    else:
-                        row = self._conn.execute(
-                            "SELECT 1 FROM frames WHERE recv_ts = ? AND path = ?",
-                            (recv_ts, rel),
-                        ).fetchone()
-                    if row is None:
+                    if not self._frame_row_references_locked(rel, confirm=False):
                         missing.append(rel)
             for rel in missing:
                 count += 1
@@ -2886,7 +2922,7 @@ class Store:
             if not rows:
                 return
             for row_id, rel_path in rows:
-                yield int(row_id), os.path.join(self._media_root, rel_path)
+                yield int(row_id), os.path.join(self._media_root, native_relpath(rel_path))
             last_id = rows[-1][0]
 
     def iter_time_order(self, batch: int = 512, since_id: "int | None" = None, until_id: "int | None" = None):
@@ -2916,7 +2952,7 @@ class Store:
             if not rows:
                 return
             for row_id, rel_path in rows:
-                yield int(row_id), os.path.join(self._media_root, rel_path)
+                yield int(row_id), os.path.join(self._media_root, native_relpath(rel_path))
             last_id = rows[-1][0]
 
     def recent_before(self, frame_id: int, n: int) -> "list[str]":
@@ -2932,7 +2968,7 @@ class Store:
                 "SELECT path FROM frames WHERE id < ? ORDER BY id DESC LIMIT ?",
                 (int(frame_id), int(n)),
             ).fetchall()
-        return [os.path.join(self._media_root, rel_path) for (rel_path,) in reversed(rows)]
+        return [os.path.join(self._media_root, native_relpath(rel_path)) for (rel_path,) in reversed(rows)]
 
     def recent_before_rows(self, frame_id: int, n: int) -> "list[dict]":
         """The ``n`` frames just before ``frame_id`` as ``{id, recv_ts, url}`` dicts.
@@ -7160,7 +7196,7 @@ class Store:
                 "cat_name": r[1],
                 "label_kind": r[2],
                 "quality": r[3],
-                "crop_path": os.path.join(self._dataset_root, r[4]),
+                "crop_path": os.path.join(self._dataset_root, native_relpath(r[4])),
                 "src_frame_id": r[5],
                 "src_recv_ts": r[6],
                 "labeled_ts": r[7],
@@ -8169,7 +8205,7 @@ class Store:
             for row_id, rel_path, detail in rows:
                 box = self._best_box(detail)
                 bbox = box[0] if box is not None else None  # None → caller markers it done
-                yield int(row_id), os.path.join(self._media_root, rel_path), bbox
+                yield int(row_id), os.path.join(self._media_root, native_relpath(rel_path)), bbox
             last_id = rows[-1][0]
 
     def count_unidentified(
@@ -9155,7 +9191,7 @@ class Store:
             ).fetchone()
         if row is None:
             return None
-        return os.path.join(self._dataset_root, row[0])
+        return os.path.join(self._dataset_root, native_relpath(row[0]))
 
     def avatar_path(self, cat_id: int) -> str:
         """The convention path for a cat's UPLOADED avatar: ``<dataset_root>/avatars/cat_<id>.jpg``.

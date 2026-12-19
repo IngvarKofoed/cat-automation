@@ -67,6 +67,7 @@ from compute.collection.store import (
     _QUALITIES,
     STAGES,
     Store,
+    native_relpath,
     stage_keeps_all_frames,
 )
 from compute.dataset import crops
@@ -3258,7 +3259,7 @@ def create_app(
             rel = item.get("crop_path")
             if not rel:
                 continue
-            subdir, base = os.path.split(rel)
+            subdir, base = os.path.split(native_relpath(rel))
             # The row's own crop_path may already be inside a geometry directory, so take
             # the CAT directory (the first component) as the search root.
             cat_dir = subdir.split(os.sep)[0] if subdir else ""

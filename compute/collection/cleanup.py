@@ -49,6 +49,12 @@ logger = logging.getLogger(__name__)
 # maintenance, not a latency-critical path.
 _NONMOTION_BATCH = 500
 _ORPHAN_BATCH = 200
+# The most files one orphan sweep may delete. Orphans are crash leftovers — the few frames
+# whose row a power loss dropped — so a sweep that finds more is reading the store wrong
+# (on 2026-12-19 a separator mismatch made every Windows-written frame look orphaned on
+# Linux, and the launch sweep deleted 4,980 live frames). Past this, the sweep stops with
+# an error and deletes nothing more; a genuine mass orphaning is cleared by hand.
+_ORPHAN_MAX_DELETES = 100
 
 
 class CleanupManager:
@@ -262,6 +268,16 @@ class CleanupManager:
         )
         return {"kind": "recut", "target": target, **summary}
 
+    @staticmethod
+    def _check_orphan_breaker(res: dict, deleted: int, scanned: int) -> None:
+        """Raise when a batch tripped ``_ORPHAN_MAX_DELETES``; the worker records it as the error."""
+        if "refused" in res:
+            raise RuntimeError(
+                f"orphan sweep stopped: {res['refused']} files in one batch of {scanned} scanned "
+                f"look orphaned, after {deleted} already deleted. Orphans are crash leftovers, so "
+                f"this many means the store is being misread; nothing more was deleted."
+            )
+
     def _run_orphan(self, store: "Store") -> dict:
         """Sweep orphaned media files in batches, releasing the lock between each.
 
@@ -279,13 +295,15 @@ class CleanupManager:
             buf.append(rel)
             scanned += 1
             if len(buf) >= _ORPHAN_BATCH:
-                res = store.delete_orphan_batch(buf)
+                res = store.delete_orphan_batch(buf, max_delete=_ORPHAN_MAX_DELETES - deleted)
+                self._check_orphan_breaker(res, deleted, scanned)
                 deleted += res["deleted"]
                 freed += res["bytes"]
                 buf = []
                 self._set_done(scanned)
         if buf and not self.stop_event.is_set():
-            res = store.delete_orphan_batch(buf)
+            res = store.delete_orphan_batch(buf, max_delete=_ORPHAN_MAX_DELETES - deleted)
+            self._check_orphan_breaker(res, deleted, scanned)
             deleted += res["deleted"]
             freed += res["bytes"]
         self._set_done(scanned)

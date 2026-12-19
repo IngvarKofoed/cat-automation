@@ -628,7 +628,13 @@ measurable here" folds that in alongside motion-only and purge spans. The
 labelled crops, `cats`, and `model_versions` are never touched by any of it: they
 carry no FK to `frames` and live outside the media dir. Cleanup otherwise stays
 manual, except orphaned JPEGs (files with no row — unreachable by construction),
-which are collected at launch.
+which are collected at launch. One sweep deletes at most 100. Orphans are crash
+leftovers, so finding more means the store is being misread, and the sweep stops.
+
+Stored relpaths (`frames.path`, `dataset_items.crop_path`) keep the separator of the
+host that wrote them, because one store is shared by the compute PC's Windows and
+Linux installs. Every reader converts a path to the local separator before joining it,
+and the orphan sweep compares paths regardless of separator.
 
 **One table is a derived cache, not a record.** `calendar_days` memoizes the
 Motion-tuning calendar's per-day frame, event and sweep-coverage counts, because

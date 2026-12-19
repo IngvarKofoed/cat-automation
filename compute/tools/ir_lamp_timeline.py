@@ -52,6 +52,7 @@ import sqlite3
 import sys
 from datetime import date, datetime, timedelta, timezone
 
+from compute.collection.store import native_relpath
 from shared.motion import lighting_measure
 
 # Same env vars/defaults as compute/api/app.py's _store_from_env and the other
@@ -236,7 +237,7 @@ def _measure(rows: "list[tuple]", media_root: str) -> "tuple[list[dict], int]":
     for i, (row_id, recv_ts, rel_path, motion) in enumerate(rows, 1):
         if i % 2000 == 0:
             print(f"         {i}/{total}…", flush=True)
-        img = cv2.imread(os.path.join(media_root, rel_path), cv2.IMREAD_COLOR)
+        img = cv2.imread(os.path.join(media_root, native_relpath(rel_path)), cv2.IMREAD_COLOR)
         if img is None:
             missing += 1
             continue

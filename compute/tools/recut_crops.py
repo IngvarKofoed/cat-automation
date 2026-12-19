@@ -77,6 +77,7 @@ import shutil
 import sqlite3
 import sys
 
+from compute.collection.store import native_relpath
 from compute.dataset import crops
 # `crop_rel_path` lives in `dataset.crops` (see there): the label-commit path needs the
 # same rule, and the API importing this CLI tool to get it would be backwards layering.
@@ -152,7 +153,7 @@ def _route(row: dict, target: "str | None", target_margin: float, dataset_root: 
     """
     if row["at_target"]:
         row["at_target_missing"] = not os.path.isfile(
-            os.path.join(dataset_root, row["crop_path"])
+            os.path.join(dataset_root, native_relpath(row["crop_path"]))
         )
         return
     # relink, then copy: both twins are candidates, and the target itself is one of them.
@@ -215,7 +216,7 @@ def read_rows(
     for (rid, cat_id, label_kind, bbox_text, crop_path, src_frame_id, src_recv_ts,
          geometry, frame_rel) in rows:
         geom = canonical_geometry(geometry)
-        frame_path = os.path.join(media_root, frame_rel) if frame_rel else None
+        frame_path = os.path.join(media_root, native_relpath(frame_rel)) if frame_rel else None
         frame_live = bool(frame_path) and os.path.isfile(frame_path)
         row = {
             "id": int(rid),
@@ -387,7 +388,7 @@ def recut(
                 # The superseded file is KEPT, always — that is what makes a move
                 # reversible without a source frame. Counted so the card can say what the
                 # disk bought; a relink supersedes nothing new, its old file simply stays.
-                if row["id"] in updated_ids and row["crop_path"] != new_rel:
+                if row["id"] in updated_ids and native_relpath(row["crop_path"]) != new_rel:
                     summary["old_files_kept"] += 1
         if on_progress is not None:
             # Falsy return = cancel. BREAK and return what was earned, rather than raising

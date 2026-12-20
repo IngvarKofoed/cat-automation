@@ -9,16 +9,18 @@
 #     with the Windows install (/mnt/elgrande/cat-automation/data/collection).
 #     The script refuses to start if that store isn't there, so a locked or
 #     unmounted disk can never make the app start a new, empty store.
+#   - The edge defaults to the Pi's LAN address, 192.168.1.122:8000, not localhost:
+#     nothing serves port 8000 on this PC, and catpi.local doesn't resolve from Linux.
 #   - On first run it also installs the GPU stack (CUDA torch + torchvision from
 #     the PyTorch index, then ultralytics + matplotlib) and checks that CUDA works.
 #     See compute/requirements-analysis.txt for why torch must come from that index.
 #
-#   ./linux-compute.sh                          # edge defaults to localhost:8000
-#   ./linux-compute.sh catpi.local:8000         # edge as an argument (http:// added if omitted)
+#   ./linux-compute.sh                          # edge defaults to the Pi at 192.168.1.122:8000
+#   ./linux-compute.sh otherhost:8000           # edge as an argument (http:// added if omitted)
 #   CAT_COLLECT_AUTOSTART=0 ./linux-compute.sh  # launch stopped (browse-only)
 #
 # Env:
-#   CAT_PI_URL             edge base URL (default http://localhost:8000; the optional 1st arg wins over it)
+#   CAT_PI_URL             edge base URL (default http://192.168.1.122:8000; the optional 1st arg wins over it)
 #   CAT_COLLECT_DIR        store root      (default /mnt/elgrande/cat-automation/data/collection)
 #   CAT_COLLECT_MAX_BYTES  retention cap   (default 1099511627776 = 1 TiB, as in compute.ps1)
 #   CAT_COLLECT_PORT       web port        (default 8001; the edge uses 8000)
@@ -83,7 +85,8 @@ PORT="${CAT_COLLECT_PORT:-8001}"
 if [ "$#" -ge 1 ]; then
   CAT_PI_URL="$1"
 fi
-CAT_PI_URL="${CAT_PI_URL:-http://localhost:8000}"
+# The Pi's address on the home LAN. If it changes, reserve it in the router or pass the new one.
+CAT_PI_URL="${CAT_PI_URL:-http://192.168.1.122:8000}"
 case "$CAT_PI_URL" in
   *://*) ;;
   *) CAT_PI_URL="http://$CAT_PI_URL" ;;

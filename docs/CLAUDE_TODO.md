@@ -17,6 +17,3 @@ is not a record of anything; `docs/changelog/` is. A line you add here is read a
   sounded at him through the vote itself. Fix by labelling his sits and rebuilding, or by not
   counting a still cat's near-identical frames as many votes. Surfaced by
   `2026-12-14-alarm-takeover-net-off`.
-- **Direction replay has no results yet** — label visits from the player on the compute PC (CSV `start,label`),
-  run `compute.tools.direction_replay --labels`, and record accuracy and the verdict in a results changelog
-  entry. Surfaced by `2026-12-22-direction-replay-tool`.

@@ -4,7 +4,7 @@ Run on the compute PC. The camera sits above the flap, so the flap is one edge o
 (the bottom by default): a cat first seen away from that edge and last seen at it went
 through the flap (``entered``); first at the edge and last away from it came out
 (``left``); the same at both ends is ``none``. A visit with two cats in a frame, or only
-one counted frame, is ``unsure``. Nothing is stored; the Store is only read.
+one counted frame, is ``unsure``. The Store is only read, except by ``--save-labels``.
 (docs/specs/2026-12-22-guess-direction-in-out-per-visit-replay.md; occupancy was parked
 by 2026-09-23-whos-home-placeholder-removed until direction could be answered.)
 
@@ -16,6 +16,9 @@ noise floor; no gallery is needed.
 With ``--labels file.csv`` (header ``start,label[,note]``; ``start`` = local
 ``YYYY-MM-DD HH:MM:SS``; label = entered|left|none) it scores the guesses, sweeps the band
 width, and gives a PASS / FAIL / NOT ENOUGH LABELS verdict against the bar.
+``--saved-labels`` scores the labels given on the admin Direction page instead, and
+``--labels file.csv --save-labels`` copies a file's labels there. That page calls
+``day_view`` and ``results_view`` here, so page and command line score alike.
 """
 from __future__ import annotations
 
@@ -28,7 +31,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
-from compute.collection.store import Store, native_relpath
+from compute.collection.store import _BRIDGE_MAX_GAP_MS, Store, native_relpath
 from compute.tools.alarm_replay import _PAGES_PER_DAY, _local_midnight_ms
 from compute.tools.diagnose_misses import _build_store, _resolve_root
 
@@ -45,7 +48,8 @@ MIN_NONE = 20
 MIN_ENTERED = 10
 MIN_LEFT = 10
 _DAY_MS = 86_400_000
-_STRADDLE_LOOKBACK_MS = 30 * 60_000   # walk this far before the first midnight
+_STRADDLE_LOOKBACK_MS = 30 * 60_000   # walk this far before the first midnight and past the last
+CANT_TELL = "cant_tell"               # a saved label that is reviewed but never scored
 
 ENTERED, LEFT, NONE = "entered", "left", "none"
 LABELS = (ENTERED, LEFT, NONE)
@@ -184,7 +188,9 @@ class VisitRec:
     guess: "str | None" = None          # None = no cat boxes
     first: "float | None" = None
     last: "float | None" = None
-    label: "str | None" = None
+    label: "str | None" = None          # a scoreable label only
+    reviewed: "str | None" = None       # the saved label, "cant_tell" included
+    note: "str | None" = None
     wh: "tuple[int, int] | None" = None
 
     @property
@@ -222,8 +228,41 @@ def match_labels(visits: "list[VisitRec]", labels: "list[Label]", rng: "tuple[in
                 f"{_stamp(v.start_ts)}"
             )
         taken[id(v)] = lb
-        v.label = lb.word
+        v.label, v.note = lb.word, lb.note or None
     return unmatched, ignored
+
+
+def match_saved(visits: "list[VisitRec]", rows: "list[dict]", rng: "tuple[int, int]"):
+    """Put saved labels on the visits they overlap. Returns ``[(row, reason)]`` unmatched.
+
+    A visit can be cut differently later (its head evicted, the bridge date moved), so a
+    label goes to the visit it overlaps most. Two labels that disagree on one visit leave it
+    unlabelled, to be answered again, rather than refusing the whole report.
+    """
+    unmatched: "list[tuple[dict, str]]" = []
+    by_visit: "dict[int, list[dict]]" = {}
+    for row in rows:
+        if not (rng[0] <= row["start_ts"] <= rng[1]):
+            continue
+        best, best_len = None, -1
+        for i, v in enumerate(visits):
+            n = min(v.end_ts, row["end_ts"]) - max(v.start_ts, row["start_ts"])
+            if n > best_len:
+                best, best_len = i, n
+        if best is None:
+            unmatched.append((row, "matches no visit"))
+        elif not visits[best].cat_visit:
+            unmatched.append((row, "visit has no cat boxes"))
+        else:
+            by_visit.setdefault(best, []).append(row)
+    for i, got in by_visit.items():
+        if len({r["label"] for r in got}) > 1:
+            unmatched.extend((r, "two different labels on one visit") for r in got)
+            continue
+        v, row = visits[i], got[0]
+        v.reviewed, v.note = row["label"], row["note"]
+        v.label = None if row["label"] == CANT_TELL else row["label"]
+    return unmatched
 
 
 # --- scoring ------------------------------------------------------------------------
@@ -338,8 +377,12 @@ def _image_size(store: Store, rel_path: str) -> "tuple[int, int] | None":
 
 
 def replay(store: Store, since: date, until: date, *, edge: str = EDGE, band: float = BAND,
-           labels: "list[Label] | None" = None, now_ms: "int | None" = None) -> Report:
-    """The guess over local days ``since``..``until`` inclusive. Raises ``ReplayRefused``."""
+           labels: "list[Label] | None" = None, saved: "list[dict] | None" = None,
+           now_ms: "int | None" = None) -> Report:
+    """The guess over local days ``since``..``until`` inclusive. Raises ``ReplayRefused``.
+
+    ``labels`` are a CSV's, ``saved`` are ``Store.direction_labels`` rows; give at most one.
+    """
     if until < since:
         raise ReplayRefused(f"--until {until} is before --since {since}")
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
@@ -352,13 +395,15 @@ def replay(store: Store, since: date, until: date, *, edge: str = EDGE, band: fl
     # Walk from a little before the first midnight, so a visit under way then is read
     # from its true start rather than cut at the range's first frame (as alarm_replay's
     # lookback does). A visit begun more than _STRADDLE_LOOKBACK_MS earlier is still cut.
-    walk_from, _ = store.resolve_ts_range(start_ms - _STRADDLE_LOOKBACK_MS, end_ms - 1)
+    walk_from, walk_to = store.resolve_ts_range(
+        start_ms - _STRADDLE_LOOKBACK_MS, end_ms - 1 + _STRADDLE_LOOKBACK_MS
+    )
     if walk_from is None:
         walk_from = since_id
     days_walked = max(1, math.ceil((max(now_ms, end_ms) - start_ms + _STRADDLE_LOOKBACK_MS) / _DAY_MS))
     # Saved bridge date (the default), so visits are cut as the player cuts them.
     events, truncated = store._walk_events(
-        walk_from, max_pages=_PAGES_PER_DAY * days_walked, with_subject=False
+        walk_from, max_pages=_PAGES_PER_DAY * days_walked, with_subject=False, until_id=walk_to
     )
     if truncated:
         raise ReplayRefused(
@@ -395,15 +440,106 @@ def replay(store: Store, since: date, until: date, *, edge: str = EDGE, band: fl
     for v in visits:
         report.totals[v.guess if v.cat_visit else NO_BOXES] += 1
 
-    if labels is not None:
+    if labels is not None or saved is not None:
         report.labelled = True
-        report.unmatched, report.ignored = match_labels(visits, labels, report.rng)
+        if labels is not None:
+            report.unmatched, report.ignored = match_labels(visits, labels, report.rng)
+        else:
+            report.unmatched = [
+                (Label(0, r["start_ts"], r["label"], r["note"] or "", _stamp(r["start_ts"])), why)
+                for r, why in match_saved(visits, saved, report.rng)
+            ]
         report.score = score_visits(visits, None, edge, band)
         report.verdict, report.reasons = verdict(report.score)
         for b in SWEEP_BANDS:
             s = score_visits(visits, None, edge, b, regroup=True)
             report.sweep.append((b, s.accuracy, s.false_cross))
     return report
+
+
+# --- the admin Direction page -------------------------------------------------------
+
+
+def _local_date(ms: int) -> date:
+    return datetime.fromtimestamp(ms / 1000.0).date()
+
+
+def _under_way(v: VisitRec, now_ms: int) -> bool:
+    """The visit may still grow: a later motion frame could bridge onto it."""
+    return now_ms - v.end_ts <= _BRIDGE_MAX_GAP_MS
+
+
+def _visit_json(v: VisitRec, g=None, first=None, last=None) -> dict:
+    if g is None:
+        g, first, last = v.guess, v.first, v.last
+    return {"start_id": v.start_id, "end_id": v.end_id, "start_ts": v.start_ts, "end_ts": v.end_ts,
+            "date": _local_date(v.start_ts).isoformat(), "name": v.name, "label": v.reviewed,
+            "note": v.note, "guess": g, "first": first, "last": last}
+
+
+def day_view(store: Store, day: date, now_ms: "int | None" = None) -> dict:
+    """One local day's cat visits to label. A visit belongs to the day it STARTED on, so one
+    straddling midnight is offered once."""
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    out = {"date": day.isoformat(), "today": _local_date(now_ms).isoformat(),
+           "visits": [], "no_cat_boxes": 0, "under_way": 0, "empty": None}
+    try:
+        r = replay(store, day, day, saved=store.direction_labels(
+            _local_midnight_ms(day), _local_midnight_ms(day + timedelta(days=1)) - 1), now_ms=now_ms)
+    except ReplayRefused as exc:
+        out["empty"] = str(exc)
+        return out
+    for v in r.visits:
+        if _local_date(v.start_ts) != day:
+            continue
+        if _under_way(v, now_ms):
+            out["under_way"] += 1
+        elif not v.cat_visit:
+            out["no_cat_boxes"] += 1
+        else:
+            out["visits"].append(_visit_json(v))
+    return out
+
+
+def results_view(store: Store, now_ms: "int | None" = None) -> dict:
+    """The verdict over every saved label, at the shipped edge and band."""
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    rows = store.direction_labels()
+    need = {"scored": MIN_SCORED, ENTERED: MIN_ENTERED, LEFT: MIN_LEFT, NONE: MIN_NONE}
+    out = {"n_labels": len(rows), "need": need, "bar": {
+        "accuracy": ACC_MIN, "false_cross": FALSE_CROSS_MAX, "recall": RECALL_MIN},
+        "edge": EDGE, "band": BAND, "report": None, "refused": None}
+    if not rows:
+        return out
+    days = sorted({_local_date(r["start_ts"]) for r in rows})
+    # A label older than the oldest stored frame has no visit left to score.
+    try:
+        r = replay(store, days[0], days[-1], saved=rows, now_ms=now_ms)
+    except ReplayRefused as exc:
+        out["refused"] = str(exc)
+        return out
+    s = r.score
+    per_day: "dict[date, list[int]]" = {}
+    for v in r.visits:
+        if v.cat_visit and not _under_way(v, now_ms):
+            d = per_day.setdefault(_local_date(v.start_ts), [0, 0])
+            d[0] += 1
+            d[1] += v.reviewed is not None
+    out["report"] = {
+        "verdict": r.verdict, "reasons": r.reasons,
+        "have": {"scored": s.n_scored, **{w: s.n_by_label.get(w, 0) for w in LABELS}},
+        "correct": s.n_correct, "accuracy": s.accuracy, "false_cross": s.false_cross,
+        "recall": s.recall,
+        "confusion": {a: {b: s.confusion[(a, b)] for b in LABELS} for a in LABELS},
+        "wrong": [_visit_json(*w) for w in s.wrong],
+        "unsure": [_visit_json(*w) for w in s.unsure_labelled],
+        "cant_tell": sum(1 for v in r.visits if v.reviewed == CANT_TELL),
+        "unmatched": [{"start_ts": lb.ts, "label": lb.word, "reason": why} for lb, why in r.unmatched],
+        "sweep": [{"band": b, "accuracy": a, "false_cross": f} for b, a, f in r.sweep],
+        "days": [{"date": d.isoformat(), "visits": n, "reviewed": k}
+                 for d, (n, k) in sorted(per_day.items()) if k],
+    }
+    return out
 
 
 # --- printing -----------------------------------------------------------------------
@@ -463,7 +599,8 @@ def print_report(report: Report, *, list_all: bool = False) -> None:
     if r.unmatched:
         print("Unmatched labels:")
         for lb, why in r.unmatched:
-            print(f"  line {lb.line}: {lb.text} {lb.word} — {why}")
+            where = f"line {lb.line}: " if lb.line else ""
+            print(f"  {where}{lb.text} {lb.word} — {why}")
     if r.ignored:
         print(f"Labels outside the range, ignored: {r.ignored}")
     print("Band sweep:  band  accuracy  false-crossing")
@@ -497,8 +634,16 @@ def main(argv: "list[str] | None" = None) -> None:
                     help="which frame edge is the flap (default bottom)")
     ap.add_argument("--band", type=_band, default=BAND, help="band depth as a fraction of the frame (default 0.15)")
     ap.add_argument("--labels", default=None, help="CSV of start,label[,note]")
+    ap.add_argument("--saved-labels", action="store_true",
+                    help="score the labels given on the admin Direction page")
+    ap.add_argument("--save-labels", action="store_true",
+                    help="also save the --labels file's matched labels to the store, for that page")
     ap.add_argument("--list", action="store_true", help="print the per-visit line for every visit")
     args = ap.parse_args(argv)
+    if args.labels and args.saved_labels:
+        ap.error("--labels and --saved-labels cannot be combined")
+    if args.save_labels and not args.labels:
+        ap.error("--save-labels needs --labels")
     try:
         labels = parse_labels(args.labels) if args.labels else None
     except ReplayRefused as exc:
@@ -507,10 +652,16 @@ def main(argv: "list[str] | None" = None) -> None:
     store = _build_store(root)
     print(f"DB: {os.path.join(root, 'index.db')}")
     try:
-        report = replay(store, args.since, args.until, edge=args.edge, band=args.band, labels=labels)
+        report = replay(store, args.since, args.until, edge=args.edge, band=args.band, labels=labels,
+                        saved=store.direction_labels() if args.saved_labels else None)
     except ReplayRefused as exc:
         raise SystemExit(f"refused: {exc}") from None
     print_report(report, list_all=args.list)
+    if args.save_labels:
+        done = [v for v in report.visits if v.label is not None]
+        for v in done:
+            store.set_direction_label(v.start_ts, v.end_ts, v.label, v.note)
+        print(f"Saved {len(done)} labels to the store.")
 
 
 if __name__ == "__main__":

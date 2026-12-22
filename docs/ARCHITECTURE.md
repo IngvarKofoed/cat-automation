@@ -344,6 +344,10 @@ empty. *Planned* — the IR camera is not yet fitted.
   in/out geometry within it.)*
 - A **track** (stage 5) gives the cat's path over time. Its crossing of the zone
   yields *enter* or *leave* with a direction confidence.
+- **Under test:** a simpler guess, from where the cat was first and last seen against the
+  flap's edge of the frame (`compute.tools.direction_replay`). The admin workbench's
+  *Direction* page plays each visit for a person to label, and scores the guess against
+  those labels. Nothing uses the guess until it passes.
 - Tracking also prevents double-counting: one visit = one track = one
   transition, no matter how many frames the cat appears in.
 - **Low frame rate matters here.** At ~5 fps a crossing may be only a handful of
@@ -589,6 +593,9 @@ Core entities (storage-agnostic):
   / `switched_off` / `uncalibrated` / `error` / `interrupted`, plus whether the Pi
   refused it as disabled). An audit log: it survives `clear()` and eviction, and a
   deciding frame whose pair no longer matches reads *gone*.
+- **Direction label** — what a person saw one visit do at the flap (entered / left / none /
+  can't tell), keyed by the visit's time so it survives `clear()` and eviction. Used only to score
+  the direction guess; no transition is derived from it.
 - **Notification** — an alert sent to the owner and its delivery state.
 - **Dataset item** — a stored crop for learning: image ref, `source`
   (collection | run-uncertain | correction), the **geometry** it was cut under

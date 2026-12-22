@@ -10,7 +10,7 @@
   (see docs/NEW_ADMIN_PLAN.md).
 
   Pages: Start · Motion tuning · Frame review · Annotation · Cats · Model
-  building · Activity. Deliberately dropped with the old console: buckets and
+  building · Direction · Activity. Deliberately dropped with the old console: buckets and
   corruption review — their /api endpoints survive for curl.
 -->
 <meta charset="utf-8" />
@@ -581,6 +581,38 @@
     border-radius: 50%; border: 1px solid var(--border); background: var(--surface);
     color: var(--muted); font-size: 10px; line-height: 1; padding: 0; cursor: pointer; }
   .cphoto .cx:hover { color: var(--bad); border-color: var(--bad); }
+
+  /* Direction page: the clip and its four answers on the left, the day's visits on the right. */
+  .dwork { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; align-items: start; }
+  @media (max-width: 760px) { .dwork { grid-template-columns: minmax(0, 1fr); } }
+  .dstage { position: relative; background: #000; border-radius: var(--radius) var(--radius) 0 0;
+    border-bottom: 3px solid var(--accent); aspect-ratio: 4 / 3; overflow: hidden;
+    display: flex; align-items: center; justify-content: center; }
+  .dstage img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .dflap { font-size: 12px; color: var(--accent); text-align: center; margin: 3px 0 10px; }
+  .dans { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+  .dans button { padding: 9px 4px; }
+  .dans kbd, .dkeys kbd { font: 11px var(--font-mono); border: 1px solid currentColor; border-radius: 3px;
+    padding: 0 4px; opacity: .7; }
+  .dreveal { min-height: 1.5em; margin-top: 10px; font-size: 13px; }
+  .dlist { max-height: 520px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+  .dlist button, .dvisit { display: grid; grid-template-columns: 62px minmax(0, 1fr) auto; gap: 8px; width: 100%;
+    text-align: left; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent;
+    padding: 6px 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .dlist button:last-child { border-bottom: 0; }
+  .dlist button.sel { background: var(--surface-2); box-shadow: inset 3px 0 0 var(--accent); }
+  .dlist .nm, .dvisit .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dvisit { grid-template-columns: 130px minmax(0, 1fr) auto; }
+  .dok { color: var(--ok); } .dbad { color: var(--bad); } .dopen { color: var(--muted); }
+  .dtables { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 24px 32px;
+    margin-top: 14px; align-items: start; }
+  .dtables table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .dtables caption { text-align: left; color: var(--muted); font-size: 12px; padding-bottom: 4px; }
+  .dtables th { font-weight: 500; color: var(--muted); text-align: right; padding: 3px 6px; }
+  .dtables th:first-child { text-align: left; padding-left: 0; }
+  .dtables td { text-align: right; padding: 3px 6px; white-space: nowrap; }
+  .dtables tbody tr > * { border-top: 1px solid var(--border); }
+  .dtables tr.cur td, .dtables tr.cur th { color: var(--text); font-weight: 600; }
 </style>
 
 <header class="appbar">
@@ -954,6 +986,7 @@
     { id: 'annotate', title: 'Annotation', sub: 'Label visits, worst-first', mount: mountAnnotate },
     { id: 'cats', title: 'Cats', sub: 'The household roster', mount: mountCats },
     { id: 'model', title: 'Model building', sub: 'Validate → build → promote', mount: mountModel },
+    { id: 'direction', title: 'Direction', sub: 'Say what each cat did at the flap, to test the in / out guess', mount: mountDirection },
     { id: 'activity', title: 'Activity', sub: 'Recent visits + manual backfill', mount: mountActivity },
     // Last: maintenance is not part of the daily loop the tabs above read as.
     { id: 'tools', title: 'Tools', sub: 'Crop shape, disk reclaim, and the store', mount: mountTools },
@@ -5352,6 +5385,289 @@
     loadEnrollable(); loadNewLabelGeom(); pollJob();
     const timer = setInterval(pollJob, 3000);
     return () => { alive = false; clearInterval(timer); };
+  }
+
+  // =======================================================================
+  //  Direction page — label what each visit did, score the replay tool's guess
+  // =======================================================================
+  // The guess stays hidden until a visit is answered: a person who has seen it agrees with
+  // it. Scoring is the command-line tool's own (compute.tools.direction_replay).
+  function mountDirection(view) {
+    const ANSWERS = [['entered', 'Entered'], ['left', 'Left'], ['none', 'None'], ['cant_tell', "Can't tell"]];
+    const WORD = Object.fromEntries(ANSWERS.map(([k, t]) => [k, t.toLowerCase()]));
+    const FRAMES = 80, ENDS = 15, FRAME_MS = 100, HOLD_MS = 900;   // a visit plays in at most ~11 s
+    const BEHIND = 'This compute PC runs an older version without the Direction page. Update it and restart.';
+    view.innerHTML = `
+      <div class="card">
+        <div class="row">
+          <button id="dPrev" aria-label="Previous day">◀</button>
+          <input type="date" id="dDate" aria-label="Day">
+          <button id="dNext" aria-label="Next day">▶</button>
+          <span id="dCount" class="note grow"></span>
+        </div>
+        <div id="dErr" class="note bad" role="alert" style="margin-top:6px" hidden></div>
+        <div id="dWork" class="dwork" style="margin-top:12px" hidden>
+          <div>
+            <div class="row" style="margin-bottom:8px"><strong id="dWho" class="grow"></strong><span id="dPos" class="note mono"></span></div>
+            <div class="dstage" id="dStage"></div>
+            <div class="dflap">The flap is at this edge</div>
+            <div class="row"><button id="dPlay">Pause</button>
+              <input id="dScrub" type="range" min="0" value="0" aria-label="Position in the visit" style="flex:1;min-width:0"></div>
+            <div class="dans" id="dAns">${ANSWERS.map(([k, t], i) => `<button data-a="${k}">${t} <kbd>${i + 1}</kbd></button>`).join('')}</div>
+            <div id="dReveal" class="dreveal" aria-live="polite"></div>
+            <p class="hint dkeys">None means the cat did not go through the flap during this visit, even if it was
+              already outside and walked away. <kbd>Space</kbd> pause, <kbd>←</kbd> <kbd>→</kbd> other visits, <kbd>Backspace</kbd> clear the answer.</p>
+          </div>
+          <div class="dlist" id="dList"></div>
+        </div>
+      </div>
+      <div class="card"><h3>Is the guess good enough?</h3><div id="dRes"><span class="note">Loading…</span></div></div>`;
+
+    let alive = true, day = null, today = null, visits = [], idx = -1, daySeq = 0;
+    let timer = null, imgs = [], pos = 0, playing = true, stageSeq = 0, ready = false;
+    let writes = Promise.resolve(), resTimer = null, resBusy = false, resAgain = false;
+    const clips = new Map();   // start_ts -> Promise<Image[]>
+    const showErr = (m) => { const e = $('#dErr', view); e.textContent = m || ''; e.hidden = !m; };
+    const errText = (e) => (/^404\b/.test(e.message) ? BEHIND : e.message);
+
+    // --- the clip --------------------------------------------------------
+    function clip(v) {
+      if (!clips.has(v.start_ts)) {
+        const p = (async () => {
+          const get = async (lo, hi, count) => (await api('GET', '/api/frames/sample?'
+            + new URLSearchParams({ count, since_id: lo, until_id: hi }))).frames;
+          const parts = [get(v.start_id, v.end_id, FRAMES)];
+          // An even spread can skip the last frames, and the two ends are what the answer is
+          // about, so a longer visit shows every frame there.
+          if (v.end_id - v.start_id >= FRAMES) {
+            parts.push(get(v.start_id, v.start_id + ENDS - 1, ENDS), get(v.end_id - ENDS + 1, v.end_id, ENDS));
+          }
+          const byId = new Map((await Promise.all(parts)).flat().map((f) => [f.id, f]));
+          const fs = [...byId.values()].sort((a, b) => a.id - b.id);
+          const got = await Promise.all(fs.map((f) => new Promise((ok) => {
+            const im = new Image(); im.alt = ''; im.onload = () => ok(im); im.onerror = () => ok(null); im.src = f.url;
+          })));
+          return got.filter(Boolean);
+        })();
+        p.catch(() => clips.delete(v.start_ts));   // a failed load may be tried again
+        clips.set(v.start_ts, p);
+      }
+      return clips.get(v.start_ts);
+    }
+    function show(i) {
+      pos = i;
+      $('#dStage', view).replaceChildren(imgs[i]);
+      $('#dScrub', view).value = i;
+    }
+    function tick() {
+      clearTimeout(timer);
+      if (!playing || !imgs.length) return;
+      const last = pos >= imgs.length - 1;
+      timer = setTimeout(() => { show(last ? 0 : pos + 1); tick(); }, last ? HOLD_MS : FRAME_MS);
+    }
+    function setPlaying(on) { playing = on; $('#dPlay', view).textContent = on ? 'Pause' : 'Play'; tick(); }
+
+    async function stage(i) {
+      const v = visits[i]; if (!v) return;
+      idx = i;
+      const seq = ++stageSeq;
+      clearTimeout(timer); imgs = []; ready = false;
+      $('#dStage', view).innerHTML = '<span class="note">Loading…</span>';
+      $('#dWho', view).textContent = `${fmtClock(v.start_ts)}  ${v.name || 'No name'}`;
+      $('#dPos', view).textContent = `${i + 1}/${visits.length}`;
+      paint();
+      const row = $('#dList .sel', view); if (row) row.scrollIntoView({ block: 'nearest' });
+      let got = [], why = 'No images left for this visit.';
+      try { got = await clip(v); } catch (e) { why = 'Could not load this visit: ' + e.message; }
+      if (!alive || seq !== stageSeq) return;
+      ready = true;   // also when nothing loaded: "can't tell" is then the answer
+      if (!got.length) { $('#dStage', view).innerHTML = `<span class="note">${esc(why)}</span>`; return; }
+      imgs = got;
+      $('#dScrub', view).max = imgs.length - 1;
+      // The picture fills the stage, so its lower edge sits on the line marking the flap.
+      $('#dStage', view).style.aspectRatio = `${imgs[0].naturalWidth} / ${imgs[0].naturalHeight}`;
+      show(0); setPlaying(true);
+      const n = nextOpen(i); if (n >= 0) clip(visits[n]).catch(() => {});   // have the next one ready
+    }
+
+    // --- the day ---------------------------------------------------------
+    function nextOpen(from) {
+      for (let k = 1; k <= visits.length; k++) { const j = (from + k) % visits.length; if (!visits[j].label) return j; }
+      return -1;
+    }
+    const agrees = (v) => v.guess === v.label;
+    function paint() {
+      const done = visits.filter((v) => v.label).length;
+      $('#dCount', view).textContent = visits.length ? `${done} of ${visits.length} answered` : '';
+      $('#dList', view).innerHTML = visits.map((v, i) => {
+        const end = v.label ? `<span class="${v.label === 'cant_tell' ? 'dopen' : agrees(v) ? 'dok' : 'dbad'}">${WORD[v.label]}</span>` : '<span class="dopen">–</span>';
+        return `<button data-i="${i}" class="${i === idx ? 'sel' : ''}"><span>${fmtClock(v.start_ts)}</span><span class="nm">${esc(v.name || 'No name')}</span>${end}</button>`;
+      }).join('');
+      const v = visits[idx];
+      view.querySelectorAll('#dAns button').forEach((b) => b.classList.toggle('on', !!v && v.label === b.dataset.a));
+      $('#dReveal', view).innerHTML = v && v.label ? revealHtml(v) : lastReveal;
+    }
+    let lastReveal = '';
+    function revealHtml(v) {
+      const cls = v.label === 'cant_tell' ? '' : agrees(v) ? 'dok' : 'dbad';
+      return `${fmtClock(v.start_ts)}: you said ${WORD[v.label]}, the tool guessed <span class="${cls}">${esc(v.guess)}</span>`
+        + (v.note ? ` <span class="note">(${esc(v.note)})</span>` : '');
+    }
+    async function loadDay(d, startTs) {
+      const seq = ++daySeq;
+      ++stageSeq; clearTimeout(timer); clips.clear(); imgs = [];
+      visits = []; idx = -1; lastReveal = '';
+      $('#dWork', view).hidden = true; $('#dCount', view).textContent = 'Loading…'; showErr('');
+      let r;
+      try {
+        await writes;   // a queued answer must be saved before its day is read back
+        r = await api('GET', '/api/direction/day' + (d ? '?date=' + d : ''));
+      } catch (e) {
+        if (alive && seq === daySeq) { $('#dCount', view).textContent = ''; showErr(errText(e)); }
+        return;
+      }
+      if (!alive || seq !== daySeq) return;
+      day = r.date; today = r.today; visits = r.visits;
+      for (const v of visits) { v.saved = v.label; v.savedNote = v.note; }   // what the server holds
+      $('#dDate', view).value = day; $('#dDate', view).max = today;
+      $('#dNext', view).disabled = day >= today;
+      if (!visits.length) {
+        $('#dCount', view).textContent = r.empty ? 'Nothing is stored for this day.' : 'No cat visits to answer on this day.';
+        return;
+      }
+      $('#dWork', view).hidden = false;
+      const at = startTs == null ? -1 : visits.findIndex((v) => v.start_ts === startTs);
+      stage(at >= 0 ? at : Math.max(0, nextOpen(-1)));
+      if (r.under_way) $('#dCount', view).textContent += `, ${r.under_way} still under way`;
+    }
+    function shiftDay(n) {
+      if (!day) return;
+      const [y, m, d] = day.split('-').map(Number), p = (x) => String(x).padStart(2, '0');
+      const t = new Date(y, m - 1, d + n);
+      loadDay(`${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())}`);
+    }
+
+    // --- answering -------------------------------------------------------
+    // The page moves on before the write lands. Writes run in order, and a failed one puts
+    // the visit back and says so, so an answer never looks saved when it is not.
+    function answer(label) {
+      const v = visits[idx]; if (!v || v.label === label) return;
+      if (label && !ready) return;   // its clip is not on screen yet, so nobody has seen it
+      const first = !v.label && label, ask = v.ask = (v.ask || 0) + 1;
+      v.label = label; v.note = null;
+      lastReveal = label ? revealHtml(v) : '';
+      showErr('');
+      writes = writes.then(() => api('POST', '/api/direction/label', { start_ts: v.start_ts, end_ts: v.end_ts, label }))
+        .then(() => { v.saved = label; v.savedNote = null; if (alive) queueResults(); })
+        .catch((e) => {
+          if (v.ask !== ask) return;   // a newer answer for this visit is queued and decides
+          v.label = v.saved; v.note = v.savedNote;
+          if (!alive) return;
+          lastReveal = '';
+          showErr(`The answer for ${fmtClock(v.start_ts)} was not saved: ${errText(e)}`);
+          paint();
+        });
+      const n = first ? nextOpen(idx) : -1;
+      if (n >= 0) stage(n); else paint();
+    }
+
+    // --- results ---------------------------------------------------------
+    function queueResults() { clearTimeout(resTimer); resTimer = setTimeout(loadResults, 1200); }
+    async function loadResults() {
+      if (resBusy) { resAgain = true; return; }
+      resBusy = true;
+      try { const r = await api('GET', '/api/direction/results'); if (alive) renderResults(r); }
+      catch (e) { if (alive) $('#dRes', view).innerHTML = `<span class="note bad">${esc(errText(e))}</span>`; }
+      resBusy = false;
+      if (resAgain && alive) { resAgain = false; loadResults(); }
+    }
+    const pct = (x) => (x == null ? '–' : (x * 100).toFixed(1) + '%');
+    const visitRow = (v) => `<button class="dvisit" data-date="${v.date}" data-ts="${v.start_ts}"><span>${v.date.slice(5)} ${fmtClock(v.start_ts)}</span>`
+      + `<span class="nm">${esc(v.name || 'No name')}</span><span>you ${WORD[v.label]}, tool ${esc(v.guess)}</span></button>`;
+    function renderResults(r) {
+      const el = $('#dRes', view), p = r.report;
+      if (!p) {
+        el.innerHTML = `<span class="note">${r.refused ? 'The answered visits are no longer stored, so they cannot be scored.' : 'Answer some visits above and the score appears here.'}</span>`;
+        return;
+      }
+      const head = { PASS: ['dok', 'Yes, it passes'], FAIL: ['dbad', 'No, it fails'], 'NOT ENOUGH LABELS': ['', 'Not enough answers yet'] }[p.verdict];
+      const short = p.verdict === 'NOT ENOUGH LABELS';
+      const left = p.days.filter((d) => d.reviewed < d.visits);
+      const K = ['entered', 'left', 'none'];
+      el.innerHTML = `<div class="${head[0]}" style="font-size:18px;font-weight:600">${head[1]}</div>
+        ${p.verdict === 'FAIL' ? `<p class="hint">${esc(p.reasons.join('; '))}</p>` : ''}
+        ${left.length ? `<p class="hint warn">Unfinished days: ${left.map((d) => `${d.date.slice(5)} (${d.reviewed} of ${d.visits})`).join(', ')}. Finish them, or the score leans towards the visits you picked.</p>` : ''}
+        <div class="dtables">
+          <table><caption>${short ? 'Answers needed for a verdict' : 'Answers scored'}</caption><tbody>
+            ${['scored', ...K].map((k) => `<tr><th>${k === 'scored' ? 'total' : k}</th><td class="${p.have[k] >= r.need[k] ? 'dok' : ''}">${p.have[k]} of ${r.need[k]}</td></tr>`).join('')}</tbody></table>
+          <table><caption>Score${short ? ' so far' : ''}, and what it must reach</caption><tbody>
+            <tr><th>correct</th><td>${pct(p.accuracy)}</td><td class="dopen">at least ${r.bar.accuracy * 100}%</td></tr>
+            <tr><th>none called a crossing</th><td>${pct(p.false_cross)}</td><td class="dopen">under ${r.bar.false_cross * 100}%</td></tr>
+            <tr><th>entered found</th><td>${pct(p.recall.entered)}</td><td class="dopen">at least ${r.bar.recall * 100}%</td></tr>
+            <tr><th>left found</th><td>${pct(p.recall.left)}</td><td class="dopen">at least ${r.bar.recall * 100}%</td></tr></tbody></table>
+          <table><caption>Your answer (rows) against the tool's guess (columns)</caption>
+            <thead><tr><th></th>${K.map((k) => `<th>${k}</th>`).join('')}</tr></thead><tbody>
+            ${K.map((a) => `<tr><th>${a}</th>${K.map((b) => `<td class="${p.confusion[a][b] ? (a === b ? 'dok' : 'dbad') : 'dopen'}">${p.confusion[a][b]}</td>`).join('')}</tr>`).join('')}</tbody></table>
+          <table><caption>Other band widths (share of the picture counted as at the flap)</caption>
+            <thead><tr><th>band</th><th>correct</th><th>none called a crossing</th></tr></thead><tbody>
+            ${p.sweep.map((s) => `<tr class="${s.band === r.band ? 'cur' : ''}"><th>${s.band.toFixed(2)}${s.band === r.band ? ' in use' : ''}</th><td>${pct(s.accuracy)}</td><td>${pct(s.false_cross)}</td></tr>`).join('')}</tbody></table>
+        </div>
+        ${p.wrong.length ? `<p class="hint">Wrong guesses, click to watch</p>${p.wrong.map(visitRow).join('')}` : ''}
+        ${p.unsure.length ? `<p class="hint">The tool was unsure (not scored)</p>${p.unsure.map(visitRow).join('')}` : ''}
+        ${p.cant_tell ? `<p class="hint">Can't tell, not scored: ${p.cant_tell}</p>` : ''}
+        ${p.unmatched.length ? `<p class="hint warn">Answers that no longer fit a visit, not scored: ${p.unmatched.map((u) => `${fmtTs(u.start_ts)} ${WORD[u.label]} (${esc(u.reason)})`).join(', ')}</p>` : ''}`;
+    }
+
+    // --- wiring ----------------------------------------------------------
+    $('#dPrev', view).addEventListener('click', () => shiftDay(-1));
+    $('#dNext', view).addEventListener('click', () => shiftDay(1));
+    // Chrome fires `change` on every digit typed, so a typed date waits for Enter or leaving
+    // the field; one picked from the calendar loads at once.
+    const dDate = $('#dDate', view);
+    let typing = false;
+    dDate.addEventListener('pointerdown', () => { typing = false; });
+    dDate.addEventListener('keydown', (e) => { if (e.key === 'Enter') dDate.blur(); else if (e.key !== 'Tab') typing = true; });
+    dDate.addEventListener('change', () => { if (typing) return; const d = dDate.value; dDate.blur(); if (d) loadDay(d); });
+    dDate.addEventListener('blur', () => {
+      if (!typing) return;
+      typing = false;
+      if (dDate.value && dDate.value !== day) loadDay(dDate.value); else if (day) dDate.value = day;
+    });
+    // A clicked button keeps focus, and Space would then press it again: an answer button would
+    // answer the NEXT visit. Only a mouse click (detail > 0) lets go; Tab focus stays.
+    view.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && e.detail) b.blur(); });
+    $('#dPlay', view).addEventListener('click', () => setPlaying(!playing));
+    $('#dScrub', view).addEventListener('input', (e) => { setPlaying(false); if (imgs.length) show(Number(e.target.value)); });
+    // Focus left on the slider would swallow the next answer key (as in the visit player).
+    for (const t of ['change', 'pointerup']) $('#dScrub', view).addEventListener(t, (e) => e.target.blur());
+    $('#dAns', view).addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && e.detail < 2) answer(b.dataset.a); });   // a double click must not answer the next visit too
+    $('#dList', view).addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) stage(Number(b.dataset.i)); });
+    $('#dRes', view).addEventListener('click', (e) => {
+      const b = e.target.closest('.dvisit'); if (!b) return;
+      const ts = Number(b.dataset.ts), at = b.dataset.date === day ? visits.findIndex((v) => v.start_ts === ts) : -1;
+      if (at >= 0) stage(at); else loadDay(b.dataset.date, ts);
+      view.scrollIntoView();
+    });
+    function onKey(e) {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+      if (idx < 0) return;
+      const k = e.key;
+      if (k >= '1' && k <= '4') answer(ANSWERS[Number(k) - 1][0]);
+      else if (k === 'ArrowRight') stage((idx + 1) % visits.length);
+      else if (k === 'ArrowLeft') stage((idx - 1 + visits.length) % visits.length);
+      else if (k === 'Backspace') answer(null);
+      // Space on a button reached by Tab presses that button, as everywhere.
+      else if (k === ' ' && !(e.target.matches && e.target.matches('button:focus-visible'))) setPlaying(!playing);
+      else return;
+      e.preventDefault();
+    }
+    document.addEventListener('keydown', onKey);
+    loadDay(null); loadResults();
+    return () => {
+      alive = false; clearTimeout(timer); clearTimeout(resTimer);
+      document.removeEventListener('keydown', onKey);
+    };
   }
 
   // =======================================================================

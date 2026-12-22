@@ -36,6 +36,7 @@ import — ``compute.sh`` launches ``uvicorn --factory ...:create_app``.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import glob
 import logging
 import math
@@ -664,6 +665,14 @@ class FlagSpanRequest(BaseModel):
         if isinstance(v, bool):
             raise ValueError("must be a frame id, not a boolean")
         return v
+
+
+class DirectionLabelRequest(BaseModel):
+    """Body of ``POST /api/direction/label``: one visit's times and what it did (null = clear)."""
+
+    start_ts: int = Field(ge=1)
+    end_ts: int = Field(ge=1)
+    label: "str | None"
 
 
 def _reject_bool_cat_ids(v):
@@ -3504,6 +3513,37 @@ def create_app(
             )
         visits = store.flagged_visits(oracle)
         return {"visits": visits, "total": len(visits)}
+
+    # --- Direction labels (admin Direction page) ----------------------------
+    #
+    # A person says what each visit did at the flap; the direction replay tool scores its
+    # guess against that. Its own functions do the work, so page and command line agree.
+
+    @app.get("/api/direction/day")
+    def api_direction_day(date: "datetime.date | None" = Query(default=None)):
+        # No date = yesterday, the newest day whose visits are all in.
+        from compute.tools import direction_replay
+
+        return direction_replay.day_view(
+            store, date or datetime.date.today() - datetime.timedelta(days=1)
+        )
+
+    @app.get("/api/direction/results")
+    def api_direction_results():
+        from compute.tools import direction_replay
+
+        return direction_replay.results_view(store)
+
+    @app.post("/api/direction/label")
+    def api_direction_label(req: DirectionLabelRequest):
+        # ``label: null`` clears it. A visit is addressed by its TIMES: frame ids restart
+        # at 1 after a Clear, and these labels outlive one.
+        try:
+            if req.label is None:
+                return {"deleted": store.delete_direction_labels(req.start_ts, req.end_ts)}
+            return store.set_direction_label(req.start_ts, req.end_ts, req.label)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/label/crop/{frame_id}")
     def api_label_crop(frame_id: int, box: str = Query(...)):

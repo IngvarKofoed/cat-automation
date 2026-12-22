@@ -204,6 +204,9 @@ _VISIT_WINDOW_MS = 3000
 _BRIDGE_MIN_IOU = 0.5
 # Matches the alarm's two-minute lookback (`deterrent.ALARM_PRESENCE_MAX_S`).
 _BRIDGE_MAX_GAP_MS = 120_000
+
+# What a person can say a visit did at the flap (`direction_labels`).
+DIRECTION_LABELS = ("entered", "left", "none", "cant_tell")
 # The bridge start date, ms epoch, in the settings KV. Written once by the API app at launch
 # when absent (`ensure_visit_bridge_since`) — never by a CLI tool. A TIMESTAMP, not an id, so
 # it stays valid across a Clear. Absent reads as "bridge nothing".
@@ -930,6 +933,20 @@ class Store:
               last_error       TEXT,
               trigger          TEXT                -- the start path: 'presence' | 'takeover'; NULL before it existed
             );
+            -- `direction_labels` is what a person saw one visit do at the flap, given on the
+            -- admin Direction page and scored by `compute.tools.direction_replay`. Hand-made
+            -- output like `dataset_items`, so it survives `clear()` and eviction. Keyed by
+            -- TIME, never frame ids: a Clear restarts ids at 1. At most one row overlaps any
+            -- instant — `set_direction_label` replaces what it overlaps.
+            CREATE TABLE IF NOT EXISTS direction_labels (
+              id         INTEGER PRIMARY KEY AUTOINCREMENT,
+              start_ts   INTEGER NOT NULL,   -- the visit's first / last recv_ts when labelled
+              end_ts     INTEGER NOT NULL,
+              label      TEXT    NOT NULL,   -- entered | left | none | cant_tell
+              note       TEXT,
+              created_ts INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_direction_labels_start ON direction_labels(start_ts);
             """
         )
         self._conn.commit()
@@ -1477,7 +1494,8 @@ class Store:
             # self-contained (no FK to `frames`), and the annotation tables' queue-dedup
             # keys on (`src_frame_id`, `src_recv_ts`) so a post-clear rowid reuse can't
             # collide (recv_ts advances) — see the annotation-tool + training-page +
-            # identification-gallery specs.
+            # identification-gallery specs. `direction_labels` is kept for the same reason
+            # (hand-made, keyed by recv_ts and not by frame id).
             self._conn.execute("DELETE FROM mode_changes")
             # Drop purge spans for the SAME rowid-reuse reason as mode_changes/groups:
             # their [start_id, end_id] are frame ids, and a full clear resets ids from
@@ -8699,9 +8717,13 @@ class Store:
         return result
 
     def _walk_events(
-        self, since_id: int, *, max_pages: int, with_subject: bool, bridge_since_ms=_BRIDGE_SAVED
+        self, since_id: int, *, max_pages: int, with_subject: bool, bridge_since_ms=_BRIDGE_SAVED,
+        until_id: "int | None" = None,
     ) -> "tuple[list[dict], bool]":
         """Every ``events`` record from ``since_id`` to now, newest first → ``(events, truncated)``.
+
+        ``until_id`` starts the walk there instead of at the newest frame, so reading an old
+        day does not cost every day since. A visit still under way at that frame is cut.
 
         The keyset walk ``door_stats`` and ``daily_visits`` share: each page asks for
         ``until_id`` = oldest loaded ``start_id`` − 1, as the frontend feed pages, so no
@@ -8723,7 +8745,6 @@ class Store:
         """
         events: "list[dict]" = []
         truncated = False
-        until_id: "int | None" = None
         pages = 0
         while pages < max_pages:
             page = self.events(
@@ -8753,6 +8774,57 @@ class Store:
         else:
             truncated = True
         return events, truncated
+
+    # --- Direction labels (admin Direction page) ---------------------------------
+
+    def set_direction_label(
+        self, start_ts: int, end_ts: int, label: str, note: "str | None" = None
+    ) -> dict:
+        """Record what the visit ``[start_ts, end_ts]`` did, replacing every label it overlaps."""
+        start_ts, end_ts = int(start_ts), int(end_ts)
+        if label not in DIRECTION_LABELS:
+            raise ValueError(f"label must be one of {list(DIRECTION_LABELS)}")
+        if start_ts > end_ts:
+            raise ValueError("start_ts must be <= end_ts")
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "DELETE FROM direction_labels WHERE start_ts <= ? AND end_ts >= ?", (end_ts, start_ts)
+                )
+                self._conn.execute(
+                    "INSERT INTO direction_labels (start_ts, end_ts, label, note, created_ts)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (start_ts, end_ts, label, note or None, int(time.time() * 1000)),
+                )
+                self._conn.commit()
+            except Exception:
+                # Else the next commit on this shared connection would keep the DELETE alone.
+                self._conn.rollback()
+                raise
+        return {"start_ts": start_ts, "end_ts": end_ts, "label": label, "note": note or None}
+
+    def delete_direction_labels(self, start_ts: int, end_ts: int) -> int:
+        """Remove every label overlapping ``[start_ts, end_ts]``. Returns how many."""
+        with self._lock:
+            n = self._conn.execute(
+                "DELETE FROM direction_labels WHERE start_ts <= ? AND end_ts >= ?",
+                (int(end_ts), int(start_ts)),
+            ).rowcount
+            self._conn.commit()
+        return int(n)
+
+    def direction_labels(
+        self, since_ts: "int | None" = None, until_ts: "int | None" = None
+    ) -> "list[dict]":
+        """Labels overlapping ``[since_ts, until_ts]`` (``None`` = open), oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT start_ts, end_ts, label, note FROM direction_labels"
+                " WHERE (? IS NULL OR end_ts >= ?) AND (? IS NULL OR start_ts <= ?)"
+                " ORDER BY start_ts, id",
+                (since_ts, since_ts, until_ts, until_ts),
+            ).fetchall()
+        return [{"start_ts": r[0], "end_ts": r[1], "label": r[2], "note": r[3]} for r in rows]
 
     # --- User-dashboard per-cat daily chart (user-cat-daily-visits-chart spec) ----
 

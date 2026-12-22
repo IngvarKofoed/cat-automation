@@ -4922,6 +4922,49 @@ class Store:
             ).fetchall()
         return [(int(fid), int(ts), int(cid), float(dist)) for fid, ts, cid, dist in rows]
 
+    def direction_frames(
+        self, since_id: int, until_id: int, *, oracle: str = "yolo-serial"
+    ) -> "list[tuple[int, int, str, list[list[float]]]]":
+        """Motion frames ``since_id``..``until_id`` that carry a cat box, oldest first.
+
+        For the direction replay tool (``compute.tools.direction_replay``). A frame is
+        returned when it is a motion frame with an ``oracle`` present verdict whose
+        (cat-only) max-box score is at or above ``_ANNOTATE_MIN_CONF`` — the feed's own
+        noise floor — and is left with at least one cat box at or above that floor.
+        Returns ``(frame_id, recv_ts, path, cat_boxes)``, ordered by ``(recv_ts, id)``,
+        ``cat_boxes`` being EVERY such box as ``[x1, y1, x2, y2, conf]``.
+
+        Not ``_present_frames``: that keeps only the best box and ignores motion, so it
+        cannot see a second cat. Not ``alarm_frames``: that needs a gallery match per
+        frame, and direction does not depend on who the cat is. The join order is pinned
+        (``CROSS JOIN`` from ``frames``, then ``analysis`` by its key) as in ``alarm_frames``.
+        Read-only; one lock hold for the query, the box parsing is outside it.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT f.id, f.recv_ts, f.path, a.detail"
+                " FROM frames f CROSS JOIN analysis a"
+                " WHERE f.id >= ? AND f.id <= ? AND f.motion = 1"
+                " AND a.frame_id = f.id AND a.analyzer = ? AND a.verdict = 1 AND a.score >= ?"
+                " ORDER BY f.recv_ts ASC, f.id ASC",
+                (int(since_id), int(until_id), oracle, _ANNOTATE_MIN_CONF),
+            ).fetchall()
+        out: "list[tuple[int, int, str, list[list[float]]]]" = []
+        for fid, ts, path, detail in rows:
+            cats: "list[list[float]]" = []
+            for box in self._detail_boxes(detail):
+                if self._box_class(box) != _COCO_CAT_CLASS_ID:
+                    continue
+                try:
+                    x1, y1, x2, y2, conf = (float(v) for v in box[:5])
+                except (TypeError, ValueError):
+                    continue
+                if conf >= _ANNOTATE_MIN_CONF:
+                    cats.append([x1, y1, x2, y2, conf])
+            if cats:
+                out.append((int(fid), int(ts), path, cats))
+        return out
+
     def events(
         self,
         since_id: "int | None",

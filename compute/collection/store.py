@@ -8820,6 +8820,7 @@ class Store:
         last ``_HOME_DAYS[0]`` days, and the wider window only when some cat has too few
         crossings there for the answer to be settled (``occupancy.fold``). A walk that could
         not read its whole range reports nothing rather than a status from part of it.
+        A visit marked for labelling (a ``label_flags`` row overlapping its span) is left out.
         """
         now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
         ours = [c["id"] for c in self.list_cats() if c["is_resident"] and c["active"]]
@@ -8837,9 +8838,20 @@ class Store:
                 if truncated:
                     return {"incomplete": True,
                             "cats": [{"cat_id": c, **occupancy.UNKNOWN} for c in ours]}
+                # Visits the household marked for labelling (the ⚑) are being checked, so they
+                # move no one. Same overlap rule as the ⚑ itself; bounded by the walked ids, not
+                # `list_label_flags`, whose newest-created cap is the wrong cut for a window.
+                top = max([hi, *(e["end_id"] for e in events)])
+                with self._lock:
+                    flags = self._conn.execute(
+                        "SELECT start_id, end_id FROM label_flags WHERE end_id >= ? AND start_id <= ?",
+                        (lo, top),
+                    ).fetchall()
                 for e in events:
                     cid = (e["identity"] or {}).get("cat_id")
                     if cid not in steps or e["start_ts"] < start:
+                        continue
+                    if any(f_end >= e["start_id"] and f_start <= e["end_id"] for f_start, f_end in flags):
                         continue
                     key = (e["start_id"], e["end_id"])
                     if key not in visits:

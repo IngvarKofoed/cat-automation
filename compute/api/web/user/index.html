@@ -1869,7 +1869,7 @@
             const el = document.createElement('span');
             el.className = 'flag-mark';
             el.textContent = '⚑';
-            el.title = 'Marked for labelling';
+            el.title = 'Being checked: not counted for who\'s home';
             el.setAttribute('aria-hidden', 'true');   // the row's aria-label already says it
             return el;
         }
@@ -1959,12 +1959,13 @@
         // ================= through the flap =================
         // `ev.direction` is set only on visits by our own cats, and only 'left' and
         // 'entered' get an arrow. 'none', 'unsure', null and an absent key (an older
-        // backend) draw nothing.
+        // backend) draw nothing. Nor does a visit marked for labelling: who's home leaves it
+        // out until its ⚑ is cleared, so an arrow would claim a crossing nothing counts.
         const DIR_ARIA = { left: ' Left.', entered: ' Came in.' };
         const DIR_PATH = { left: 'M8 14V2.5M3.5 7L8 2.5 12.5 7', entered: 'M8 2v11.5M3.5 9L8 13.5 12.5 9' };
         function dirMark(ev) {
             const path = DIR_PATH[ev.direction];
-            if (!path) return null;
+            if (!path || isFlagged(ev)) return null;
             const el = document.createElement('span');
             el.className = 'dir-mark';
             el.innerHTML = `<svg viewBox="0 0 16 16" focusable="false"><path d="${path}" fill="none"`
@@ -2641,7 +2642,7 @@
                 refreshNavAfterMarkChange();
             }
         }
-        // Repaint just this event's card markers — ✓ and ⚑ — so a tap doesn't rebuild the
+        // Repaint just this event's card markers — ✓, ⚑ and the arrow the ⚑ hides — so a tap doesn't rebuild the
         // rail (which would drop the reader's scroll position while the modal is open).
         // BOTH marks in one function, not one each: a confirm can add the ✓ *and* clear an
         // overlapping ⚑, which is one repaint of one row.
@@ -2655,7 +2656,7 @@
             if (!chipRow) {
                 // A card can have no chip row at all (no pill, no health dot). Make one
                 // rather than bail, or a mark would only appear after a reload.
-                if (!isHandled(ev)) return;
+                if (!isHandled(ev) && !dirMark(ev)) return;
                 chipRow = document.createElement('div');
                 chipRow.className = 'chip-row';
                 row.querySelector('.event-meta').appendChild(chipRow);
@@ -2667,6 +2668,11 @@
             else if (oldLabel) oldLabel.remove();
             if (isFlagged(ev)) { if (!oldFlag) chipRow.appendChild(flagMark()); }
             else if (oldFlag) oldFlag.remove();
+            // A marked visit draws no arrow (dirMark), so toggling the ⚑ flips it too.
+            const dir = dirMark(ev);
+            const oldDir = chipRow.querySelector('.dir-mark');
+            if (oldDir && !dir) oldDir.remove();
+            else if (dir && !oldDir) chipRow.insertBefore(dir, chipRow.querySelector('.alarm-mark, .label-mark, .flag-mark'));
         }
 
         // ================= router =================
@@ -2982,7 +2988,8 @@
         function visitAriaExtras(ev) {
             const health = visitHealth(ev.detection);
             const healthText = health ? ` Detection ${TL_WORD[health]}.` : '';
-            const flagText = isFlagged(ev) ? ' Marked for labelling.' : '';
+            const flagged = isFlagged(ev);
+            const flagText = flagged ? ' Marked for labelling: being checked, not counted for who\'s home.' : '';
             // Both marks are aria-hidden, so this sentence is the ONLY way either reaches a
             // screen reader — and it is shared with the dialog's own label, so the row and
             // the modal can never claim different things about one visit.
@@ -2990,7 +2997,7 @@
             // The alarm mark is aria-hidden too; same order as on the card.
             const alarm = alarmState(ev);
             const alarmText = alarm ? ALARM_ARIA[alarm] : '';
-            const dirText = DIR_ARIA[ev.direction] || '';
+            const dirText = flagged ? '' : (DIR_ARIA[ev.direction] || '');
             return `${healthText}${dirText}${alarmText}${labelText}${flagText}`;
         }
         function setRowLabel(row, ev) {

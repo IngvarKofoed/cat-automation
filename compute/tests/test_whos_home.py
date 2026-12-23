@@ -191,3 +191,90 @@ def test_correction_made_during_a_visit(house, said, visit, state, by_hand):
     house.store.set_home(house.kali, said, now_ms=(start + end) // 2)
     k = house.home()[house.kali]
     assert (k["state"], k["by_hand"], k["doubt"]) == (state, by_hand, None)
+
+
+# --- A visit marked for labelling (the ⚑) moves no one ---------------------------------
+
+
+def _flag(house, visit):
+    _t, ids = visit
+    assert house.store.add_label_flag(min(ids), max(ids)) is not None
+    return ids
+
+
+def _state(house, cid):
+    k = house.home()[cid]
+    return k["state"], k["since_ts"], k["doubt"]
+
+
+def test_flagged_crossing_falls_back_to_the_one_before(house):
+    went = house.by(house.kali, house.left())
+    came = house.entered()
+    house.by(house.kali, came)
+    assert _state(house, house.kali) == ("home", came[0], None)
+    ids = _flag(house, came)
+    assert _state(house, house.kali) == ("out", went, None)
+    # Un-marking counts it again.
+    assert house.store.delete_label_flags_overlapping(min(ids), max(ids)) == 1
+    assert _state(house, house.kali) == ("home", came[0], None)
+
+
+def test_flagged_crossing_falls_back_to_a_correction(house):
+    house.store.set_home(house.kali, "out", now_ms=house.t)
+    said = house.t
+    house.t += 1000
+    came = house.entered()
+    house.by(house.kali, came)
+    _flag(house, came)
+    k = house.home()[house.kali]
+    assert (k["state"], k["since_ts"], k["by_hand"]) == ("out", said, True)
+
+
+def test_a_flag_on_part_of_the_visit_excludes_it(house):
+    house.by(house.kali, house.left())
+    came = house.entered()
+    house.by(house.kali, came)
+    mid = came[1][1]
+    house.store.add_label_flag(mid, mid)
+    assert _state(house, house.kali)[0] == "out"
+
+
+def test_a_flag_on_another_cats_visit_leaves_this_cat_alone(house):
+    house.by(house.kali, house.left())
+    came = house.entered()
+    house.by(house.kali, came)
+    saffi = house.entered()
+    house.by(house.saffi, saffi)
+    _flag(house, saffi)
+    assert _state(house, house.kali) == ("home", came[0], None)
+    assert house.home()[house.saffi]["state"] is None
+
+
+def test_a_flagged_none_visit_raises_no_doubt(house):
+    house.by(house.kali, house.left())
+    came = house.entered()
+    house.by(house.kali, came)
+    seen = house.none()
+    house.by(house.kali, seen)
+    assert _state(house, house.kali)[2] == "seen_outside"
+    _flag(house, seen)
+    assert _state(house, house.kali) == ("home", came[0], None)
+
+
+def test_a_cats_only_crossing_flagged_reads_unknown(house):
+    came = house.entered()
+    house.by(house.kali, came)
+    _flag(house, came)
+    assert _state(house, house.kali) == (None, None, None)
+
+
+def test_a_flag_leaves_the_feed_and_visits_counts_alone(house):
+    house.by(house.kali, house.left())
+    came = house.entered()
+    house.by(house.kali, came)
+    feed = house.store.events(None, None, with_direction=True)["events"]
+    stats = house.store.door_stats(now_ms=house.t)
+    _flag(house, came)
+    assert house.store.events(None, None, with_direction=True)["events"] == feed
+    assert [e["direction"] for e in feed] == ["entered", "left"]
+    assert house.store.door_stats(now_ms=house.t) == stats

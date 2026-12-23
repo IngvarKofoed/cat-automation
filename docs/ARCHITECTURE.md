@@ -351,7 +351,8 @@ empty. *Planned* — the IR camera is not yet fitted.
   label and scores the guess against those labels. Only the user app's display uses it.
 - **Occupancy as built** is worked out on read, not from stored transitions
   (`Store.home_status`, `compute/tracking/occupancy.py`): for each resident, a fold over the
-  feed's own visits and any hand correction (`home_corrections`). The newest crossing wins, and
+  feed's own visits and any hand correction (`home_corrections`), skipping any visit marked for
+  labelling (a `label_flags` row overlapping it) until its ⚑ is cleared. The newest crossing wins, and
   the answer carries a doubt when the record does not add up. It reads the last 2 days, and
   up to 14 when a cat has fewer than two crossings in them. Nothing acts on it.
 - Tracking also prevents double-counting: one visit = one track = one

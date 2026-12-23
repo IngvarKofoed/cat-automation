@@ -489,6 +489,37 @@
             min-height: 2.4em;
         }
         .cat-seen .never { font-style: italic; }
+        /* Who's home: a resident's Home / Out line and its hand correction. Told in words;
+           the doubt is muted rather than coloured, since it is a hedge and not a warning. */
+        .home { display: flex; flex-direction: column; align-items: center; align-self: stretch; }
+        .home-head { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; column-gap: .6rem; }
+        .home-status { font-size: .9rem; font-variant-numeric: tabular-nums; }
+        .home-line { font-weight: 700; }
+        .home-since { white-space: nowrap; }
+        .home-doubt, .home-why { color: var(--muted); font-size: .8rem; }
+        .home-doubt { display: inline-block; white-space: nowrap; }   /* wraps whole, never mid-phrase */
+        .home-change, .home-choice {
+            min-height: 44px;
+            cursor: pointer;
+            font-size: .8rem;
+            font-weight: 600;
+        }
+        .home-change { min-width: 44px; padding: 0 .25rem; border: 0; background: none; color: var(--porch); }
+        .home-change span { border-bottom: 1px dashed color-mix(in srgb, var(--porch) 55%, transparent); padding-bottom: 1px; }
+        .home-change:hover { color: color-mix(in srgb, var(--porch) 80%, var(--ink)); }
+        .home-choices { display: flex; gap: .5rem; margin-top: .3rem; align-self: stretch; justify-content: center; }
+        .home-choices.hidden { display: none; }
+        .home-choice {
+            flex: 1;
+            max-width: 6rem;
+            border: 1px solid var(--hairline);
+            border-radius: var(--radius-sm);
+            background: var(--surface-2);
+        }
+        .home-choice:hover { border-color: var(--porch); }
+        .home-change:disabled, .home-choice:disabled { opacity: .6; cursor: default; }
+        .home-msg { font-size: .8rem; margin-top: .3rem; overflow-wrap: anywhere; }
+        .home-msg:empty { display: none; }
         .set-photo {
             margin-top: .25rem;
             font-size: .8rem;
@@ -1118,6 +1149,16 @@
         }
         .alarm-mark svg { display: block; width: 1em; height: 1em; }
         .alarm-mark.silenced { color: var(--muted); }
+        /* One of ours went through the flap: up = left, down = came in (who's-home spec).
+           Muted ink, since it is a fact and not a warning. */
+        .dir-mark {
+            flex: none;
+            display: inline-flex;
+            color: var(--muted);
+            font-size: .85rem;
+            line-height: 1;
+        }
+        .dir-mark svg { display: block; width: 1em; height: 1em; }
         .player-actions {
             display: flex;
             align-items: center;
@@ -1348,6 +1389,7 @@
             </div>
             <div class="note error hidden" id="catsError"></div>
             <div class="note warn hidden" id="catsModelNote"></div>
+            <div class="note warn hidden" id="catsHomeNote"></div>
             <div id="catsBody"></div>
         </section>
 
@@ -1582,7 +1624,7 @@
         const activityErrorEl = $('activityError');
         const activityEmptyEl = $('activityEmpty'), railEl = $('activityRail');
         const feedFootEl = $('feedFoot'), feedSentinelEl = $('feedSentinel');
-        const catsErrorEl = $('catsError'), catsModelNoteEl = $('catsModelNote'), catsBodyEl = $('catsBody');
+        const catsErrorEl = $('catsError'), catsModelNoteEl = $('catsModelNote'), catsBodyEl = $('catsBody'), catsHomeNoteEl = $('catsHomeNote');
         const visitsErrorEl = $('visitsError'), visitsNoteEl = $('visitsNote'), visitsBodyEl = $('visitsBody');
         const vcHeadEl = $('vcHead'), vcErrorEl = $('vcError'), vcNoteEl = $('vcNote');
         const vcEmptyEl = $('vcEmpty'), vcMainEl = $('vcMain'), vcSegEl = $('vcSeg');
@@ -1911,6 +1953,23 @@
             el.className = 'alarm-mark' + (state === 'silenced' ? ' silenced' : '');
             el.innerHTML = state === 'silenced' ? ALARM_SVG_OFF : ALARM_SVG_ON;
             el.title = ALARM_TITLE[state];
+            el.setAttribute('aria-hidden', 'true');   // the row's aria-label already says it
+            return el;
+        }
+        // ================= through the flap =================
+        // `ev.direction` is set only on visits by our own cats, and only 'left' and
+        // 'entered' get an arrow. 'none', 'unsure', null and an absent key (an older
+        // backend) draw nothing.
+        const DIR_ARIA = { left: ' Left.', entered: ' Came in.' };
+        const DIR_PATH = { left: 'M8 14V2.5M3.5 7L8 2.5 12.5 7', entered: 'M8 2v11.5M3.5 9L8 13.5 12.5 9' };
+        function dirMark(ev) {
+            const path = DIR_PATH[ev.direction];
+            if (!path) return null;
+            const el = document.createElement('span');
+            el.className = 'dir-mark';
+            el.innerHTML = `<svg viewBox="0 0 16 16" focusable="false"><path d="${path}" fill="none"`
+                + ' stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+            el.title = ev.direction === 'left' ? 'Left' : 'Came in';
             el.setAttribute('aria-hidden', 'true');   // the row's aria-label already says it
             return el;
         }
@@ -2292,6 +2351,7 @@
             ev.subject = fresh.subject;
             ev.identity = fresh.identity;
             ev.detection = fresh.detection;
+            ev.direction = fresh.direction;
             return true;
         }
         async function analyseVisit() {
@@ -2465,7 +2525,7 @@
             renderClipButton(c.ev);
         }
 
-        // Repaint one card's rail dot, pill and health dot after its subject changed,
+        // Repaint one card's rail dot, pill, health dot and arrow after its subject changed,
         // without rebuilding the rail (which would drop the reader's scroll position —
         // and the modal is open over it). Mirrors renderActivityRowMarks's shape; the ✓/⚑
         // that one owns are left alone, since analysing a visit changes neither.
@@ -2479,18 +2539,19 @@
             if (railDot) railDot.className = 'dot ' + subjectCssClass(subjectKind(ev));
             const chip = subjectChip(ev);
             const health = healthDot(ev);      // takes the EVENT, not ev.detection
+            const dir = dirMark(ev);
             let chipRow = row.querySelector('.chip-row');
             if (!chipRow) {
                 // An un-analysed card always had a pill, so this is defensive — but a card
                 // with no chip row at all is reachable (no pill, no health dot, no marks),
                 // and bailing would hide the very result the user asked for.
-                if (!chip && !health) return;
+                if (!chip && !health && !dir) return;
                 chipRow = document.createElement('div');
                 chipRow.className = 'chip-row';
                 row.querySelector('.event-meta').appendChild(chipRow);
             }
-            // Order is pill, health dot, alarm mark, ✓, ⚑ (see the card builder), so a new
-            // pill goes first and a new health dot before whichever mark comes first
+            // Order is pill, health dot, arrow, alarm mark, ✓, ⚑ (see the card builder), so a
+            // new pill goes first and a new health dot or arrow before whichever mark comes first
             // (querySelector over the union returns it in document order). The alarm mark
             // must be IN that union, or a card with no ✓/⚑ gets its dot after the alarm.
             const oldChip = chipRow.querySelector('.chip');
@@ -2500,7 +2561,11 @@
             const oldHealth = chipRow.querySelector('.health-dot');
             if (oldHealth && health) chipRow.replaceChild(health, oldHealth);
             else if (oldHealth) oldHealth.remove();
-            else if (health) chipRow.insertBefore(health, chipRow.querySelector('.alarm-mark, .label-mark, .flag-mark'));
+            else if (health) chipRow.insertBefore(health, chipRow.querySelector('.dir-mark, .alarm-mark, .label-mark, .flag-mark'));
+            const oldDir = chipRow.querySelector('.dir-mark');
+            if (oldDir && dir) chipRow.replaceChild(dir, oldDir);
+            else if (oldDir) oldDir.remove();
+            else if (dir) chipRow.insertBefore(dir, chipRow.querySelector('.alarm-mark, .label-mark, .flag-mark'));
         }
         // Optimistic: the label flips at once (the write takes the store lock and can
         // queue behind the collector), and reverts with a message if the call fails.
@@ -2627,6 +2692,7 @@
             // Leaving Activity fully closes the modal (stops the timer, releases the
             // scroll-lock) so it can't tick in the background or reappear on return.
             if (r !== 'activity') closePlayer();
+            if (r !== 'cats') closeHomeEditor();
             if (r === 'activity') enterActivity();
             else if (r === 'visits') { if (vcPath !== null) loadVisitDrill(); else loadVisits(); }
             else if (r === 'cats') loadCats();
@@ -2924,7 +2990,8 @@
             // The alarm mark is aria-hidden too; same order as on the card.
             const alarm = alarmState(ev);
             const alarmText = alarm ? ALARM_ARIA[alarm] : '';
-            return `${healthText}${alarmText}${labelText}${flagText}`;
+            const dirText = DIR_ARIA[ev.direction] || '';
+            return `${healthText}${dirText}${alarmText}${labelText}${flagText}`;
         }
         function setRowLabel(row, ev) {
             row.setAttribute('aria-label',
@@ -2972,23 +3039,25 @@
             rel.className = 'event-rel';
             rel.textContent = relativeTime(ev.start_ts);
             meta.append(time, rel);
-            // The identity/subject pill, the visit-health dot, the alarm mark, the ✓ and
-            // the ⚑ share one line — the alarm is a fact of the visit, so it sits with the
+            // The identity/subject pill, the visit-health dot, the in/out arrow, the alarm
+            // mark, the ✓ and the ⚑ share one line — the alarm is a fact of the visit, so it sits with the
             // pill and dot, before the two household actions. The ✓ is drawn HERE and not
             // only by the incremental repaint, so a reload or an appended page marks visits
             // labelled in an earlier session too. The alarm mark is drawn only here: no tap
             // in this app changes alarm state, and the feed reload refreshes it.
             const chip = subjectChip(ev);
             const healthEl = healthDot(ev);
+            const dirEl = dirMark(ev);
             const alarm = alarmState(ev);
             const alarmEl = alarm ? alarmMark(alarm) : null;
             const labelEl = isLabelled(ev) ? labelMark() : null;
             const flagEl = isFlagged(ev) ? flagMark() : null;
-            if (chip || healthEl || alarmEl || labelEl || flagEl) {
+            if (chip || healthEl || dirEl || alarmEl || labelEl || flagEl) {
                 const chipRow = document.createElement('div');
                 chipRow.className = 'chip-row';
                 if (chip) chipRow.appendChild(chip);
                 if (healthEl) chipRow.appendChild(healthEl);
+                if (dirEl) chipRow.appendChild(dirEl);
                 if (alarmEl) chipRow.appendChild(alarmEl);
                 if (labelEl) chipRow.appendChild(labelEl);
                 if (flagEl) chipRow.appendChild(flagEl);
@@ -4688,20 +4757,68 @@
         });
 
         // ================= CATS view =================
-        async function loadCats() {
-            hideNote(catsErrorEl);
+        // Never rebuild the cards while a Home / Out choice is open or saving: the buttons
+        // would close under the finger. A load skipped or outdated for that reason runs
+        // once the card is done.
+        let catsSeq = 0;             // the newest load wins
+        let homeEpoch = 0;           // bumped per correction; an older load must not undo it
+        let catsReloadPending = false;
+        let homeOpen = null;         // close() of the one card whose buttons are open
+        let homeSaving = 0;
+
+        function catsBusy() { return homeOpen !== null || homeSaving > 0; }
+        function settleCats() {
+            if (catsReloadPending && !catsBusy() && route === 'cats') loadCats();
+        }
+        function closeHomeEditor() {
+            if (homeOpen) homeOpen();
+        }
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && homeOpen) { homeOpen(true); settleCats(); }
+        });
+
+        // Home status is an extra on the cards: any failure (an older compute PC has no
+        // such route) reads as null and the cards render without it.
+        async function fetchHome() {
             try {
-                const res = await fetch('/api/cats/overview');
-                if (!res.ok) throw new Error(await errorFromResponse(res));
+                const res = await fetch('/api/cats/home');
+                if (!res.ok) return null;
                 const data = await res.json();
-                renderCats(data);
-            } catch (err) {
-                catsBodyEl.innerHTML = '';
-                showNote(catsErrorEl, `Couldn't load the cats: ${err.message}`);
+                return Array.isArray(data.cats) ? data : null;
+            } catch {
+                return null;
             }
         }
 
-        function renderCats(data) {
+        async function loadCats() {
+            if (catsBusy()) { catsReloadPending = true; return; }
+            catsReloadPending = false;
+            const seq = ++catsSeq, epoch = homeEpoch;
+            hideNote(catsErrorEl);
+            let data, home, failure = null;
+            try {
+                [data, home] = await Promise.all([
+                    fetch('/api/cats/overview').then(async (res) => {
+                        if (!res.ok) throw new Error(await errorFromResponse(res));
+                        return res.json();
+                    }),
+                    fetchHome(),
+                ]);
+            } catch (err) {
+                failure = err;
+            }
+            if (seq !== catsSeq) return;
+            if (epoch !== homeEpoch || catsBusy()) { catsReloadPending = true; settleCats(); return; }
+            if (failure) {
+                catsBodyEl.innerHTML = '';
+                hideNote(catsHomeNoteEl);
+                showNote(catsErrorEl, `Couldn't load the cats: ${failure.message}`);
+                return;
+            }
+            renderCats(data, home);
+        }
+
+        function renderCats(data, home) {
             // Retired cats are hidden — this is a glance at who's around now. Truthiness,
             // NOT `!== 0`: the API serialises `active` as a JSON boolean, so `false !== 0`
             // is true and the old test never filtered anything.
@@ -4721,6 +4838,15 @@
                 hideNote(catsModelNoteEl);
             }
 
+            if (!home) showNote(catsHomeNoteEl, "Home status couldn't be loaded.");
+            else if (home.incomplete) showNote(catsHomeNoteEl,
+                "Home status couldn't be worked out, because not all of the recent visits could be read.");
+            else hideNote(catsHomeNoteEl);
+            const homeById = new Map((home ? home.cats : []).map(h => [h.cat_id, h]));
+
+            // A background rebuild must not drop keyboard focus from a Change control.
+            const focused = catsBodyEl.contains(document.activeElement)
+                ? document.activeElement.dataset.focusKey : null;
             catsBodyEl.innerHTML = '';
             if (!cats.length) {
                 const empty = document.createElement('div');
@@ -4729,11 +4855,15 @@
                 catsBodyEl.appendChild(empty);
                 return;
             }
-            if (residents.length) catsBodyEl.appendChild(catsSection('Our cats', 'The cats who live here.', residents));
-            if (neighbours.length) catsBodyEl.appendChild(catsSection('Neighbours', 'Named cats that visit but live elsewhere.', neighbours));
+            if (residents.length) catsBodyEl.appendChild(catsSection('Our cats', 'The cats who live here.', residents, homeById));
+            if (neighbours.length) catsBodyEl.appendChild(catsSection('Neighbours', 'Named cats that visit but live elsewhere.', neighbours, homeById));
+            if (focused) {
+                const again = catsBodyEl.querySelector(`[data-focus-key="${focused}"]`);
+                if (again) again.focus({ preventScroll: true });
+            }
         }
 
-        function catsSection(title, kicker, list) {
+        function catsSection(title, kicker, list, homeById) {
             const sec = document.createElement('div');
             sec.className = 'cats-section';
             const h = document.createElement('h2');
@@ -4744,7 +4874,7 @@
             h.appendChild(k);
             const grid = document.createElement('div');
             grid.className = 'cat-grid';
-            for (const c of list) grid.appendChild(catCard(c));
+            for (const c of list) grid.appendChild(catCard(c, c.is_resident ? homeById.get(c.id) : null));
             sec.append(h, grid);
             // secondary line describing the group
             const lead = document.createElement('p');
@@ -4754,7 +4884,126 @@
             return sec;
         }
 
-        function catCard(cat) {
+        // "19:27", "yesterday 22:40", "19/12-2026 22:40".
+        function sinceText(ts) {
+            const day = dayLabel(ts);
+            if (day === 'Today') return timeOfDay(ts);
+            return `${day === 'Yesterday' ? 'yesterday' : day} ${timeOfDay(ts)}`;
+        }
+        // The same, mid-sentence: "at 02:30", "yesterday at 02:30", "on 19/12-2026 at 02:30".
+        function atText(ts) {
+            const day = dayLabel(ts);
+            const at = `at ${timeOfDay(ts)}`;
+            if (day === 'Today') return at;
+            return day === 'Yesterday' ? `yesterday ${at}` : `on ${day} ${at}`;
+        }
+        function doubtText(h) {
+            if (h.doubt === 'seen_outside') return `Seen outside ${atText(h.doubt_ts)}, but never seen leaving.`;
+            if (h.doubt === 'missed_crossing') return 'A trip in or out was missed.';
+            if (h.doubt === 'unclear_visit') return `A later visit ${atText(h.doubt_ts)} was unclear.`;
+            return '';
+        }
+
+        function homeBlock(cat, record) {
+            const name = cat.name || `Cat #${cat.id}`;
+            const el = (tag, className, text) => {
+                const node = document.createElement(tag);
+                node.className = className;
+                if (text != null) node.textContent = text;
+                return node;
+            };
+            const block = el('div', 'home');
+            const head = el('div', 'home-head');
+            const status = el('div', 'home-status');
+            status.setAttribute('aria-live', 'polite');
+            const change = el('button', 'home-change');
+            change.type = 'button';
+            change.appendChild(el('span', '', 'Change'));
+            change.setAttribute('aria-label', `Change whether ${name} is home or out`);
+            change.setAttribute('aria-expanded', 'false');
+            change.dataset.focusKey = `home-${cat.id}`;
+            const why = el('div', 'home-why');
+            const choices = el('div', 'home-choices hidden');
+            choices.setAttribute('role', 'group');
+            choices.setAttribute('aria-label', `Where is ${name}?`);
+            const msg = el('div', 'home-msg');
+            msg.setAttribute('role', 'alert');
+
+            function paint(h) {
+                status.textContent = '';
+                const word = h.state === 'home' ? 'Home' : h.state === 'out' ? 'Out' : null;
+                const line = el('span', 'home-line', word ? `${word} since ` : 'Not known yet');
+                if (word) line.appendChild(el('span', 'home-since', sinceText(h.since_ts)));
+                status.appendChild(line);
+                const reason = word ? doubtText(h) : '';
+                if (reason) status.append(' ', el('span', 'home-doubt', 'may be wrong'));
+                why.textContent = reason;
+                if (reason) status.appendChild(why);   // the second line, above Change
+            }
+
+            function close(takeFocus) {
+                if (homeOpen === close) homeOpen = null;
+                choices.classList.add('hidden');
+                change.setAttribute('aria-expanded', 'false');
+                msg.textContent = '';
+                if (takeFocus === true) change.focus({ preventScroll: true });
+            }
+            change.addEventListener('click', () => {
+                if (homeOpen === close) { close(); settleCats(); return; }
+                closeHomeEditor();
+                homeOpen = close;
+                choices.classList.remove('hidden');
+                change.setAttribute('aria-expanded', 'true');
+            });
+
+            function setBusy(on) {
+                for (const b of [change, ...choices.children]) b.disabled = on;
+            }
+            async function save(state, button) {
+                homeSaving++;
+                homeEpoch++;
+                setBusy(true);
+                msg.textContent = '';
+                // Disabling drops focus to the page; put it back unless the reader moved on.
+                const refocus = (target) => {
+                    if (document.activeElement === document.body && block.isConnected) {
+                        target.focus({ preventScroll: true });
+                    }
+                };
+                try {
+                    const res = await fetch(`/api/cats/${cat.id}/home`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ state }),
+                    });
+                    if (!res.ok) throw new Error(await errorFromResponse(res));
+                    paint(await res.json());
+                    setBusy(false);
+                    close();
+                    refocus(change);
+                } catch (err) {
+                    setBusy(false);
+                    msg.textContent = `Couldn't save: ${err.message}`;
+                    refocus(choices.classList.contains('hidden') ? change : button);
+                } finally {
+                    homeSaving--;
+                    settleCats();
+                }
+            }
+            for (const [state, label] of [['home', 'Home'], ['out', 'Out']]) {
+                const button = el('button', 'home-choice', label);
+                button.type = 'button';
+                button.addEventListener('click', () => save(state, button));
+                choices.appendChild(button);
+            }
+
+            paint(record);
+            head.append(status, change);
+            block.append(head, choices, msg);
+            return block;
+        }
+
+        function catCard(cat, home) {
             const card = document.createElement('div');
             card.className = 'cat-card';
 
@@ -4813,12 +5062,14 @@
             file.accept = 'image/*';
             file.addEventListener('change', () => {
                 const f = file.files && file.files[0];
-                if (f) uploadAvatar(cat.id, f, label);
+                if (f) { closeHomeEditor(); uploadAvatar(cat.id, f, label); }
                 file.value = '';   // let the same file be re-picked later
             });
             label.appendChild(file);
 
-            card.append(wrap, name, tag, seen, label);
+            card.append(wrap, name, tag);
+            if (home) card.appendChild(homeBlock(cat, home));
+            card.append(seen, label);
             return card;
         }
 
@@ -4876,6 +5127,8 @@
                 await loadCats();                  // re-render (rebuilds this card)
             } catch (err) {
                 showNote(catsErrorEl, `Couldn't set the photo: ${err.message}`);
+            } finally {
+                // On success too: the card is not rebuilt while a Home / Out choice is open.
                 labelEl.classList.remove('busy');
                 if (prev) prev.textContent = 'Set photo';
             }

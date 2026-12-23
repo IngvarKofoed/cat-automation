@@ -17,6 +17,7 @@ from compute.collection.store import VISIT_BRIDGE_SINCE_KEY, Store
 from compute.ingest import StreamFrame
 from compute.tools import direction_replay as dr
 from compute.tools.direction_replay import ReplayRefused, guess, replay
+from compute.tracking.direction import edge_distance
 from shared.wire import StreamFrameMeta
 
 W, H = 640, 480
@@ -144,9 +145,9 @@ def test_other_edges():
     assert guess(_fr([top_box], [far_box]), W, H, "top", 0.15)[0] == dr.LEFT
     right_box = [560, 100, 635, 200, 0.8]
     assert guess(_fr([far_box], [right_box]), W, H, "right", 0.15)[0] == dr.ENTERED
-    assert dr.edge_distance(top_box, W, H, "top") == pytest.approx(5 / H)
-    assert dr.edge_distance(left_box, W, H, "left") == pytest.approx(5 / W)
-    assert dr.edge_distance(right_box, W, H, "right") == pytest.approx(1 - 635 / W)
+    assert edge_distance(top_box, W, H, "top") == pytest.approx(5 / H)
+    assert edge_distance(left_box, W, H, "left") == pytest.approx(5 / W)
+    assert edge_distance(right_box, W, H, "right") == pytest.approx(1 - 635 / W)
 
 
 def test_band_changes_guess():

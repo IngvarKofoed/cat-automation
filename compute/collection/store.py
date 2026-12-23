@@ -37,6 +37,7 @@ from compute.analysis.yolo import (  # import-light COCO class-id constants (yol
     _COCO_CAT_CLASS_ID,
     _COCO_PERSON_CLASS_ID,
 )
+from compute.tracking import direction, occupancy  # pure rules, no ML and no store import
 from shared.motion import corruption_thresholds, lighting_version  # import-light (cv2/numpy are lazy in shared.motion)
 
 # Oldest-first eviction batch size: eviction selects and deletes rows in chunks
@@ -204,6 +205,12 @@ _VISIT_WINDOW_MS = 3000
 _BRIDGE_MIN_IOU = 0.5
 # Matches the alarm's two-minute lookback (`deterrent.ALARM_PRESENCE_MAX_S`).
 _BRIDGE_MAX_GAP_MS = 120_000
+
+# `home_status`: the days it reads first, then the most it ever reads; how far before the
+# window it starts walking; and its page budget.
+_HOME_DAYS = (2, 14)
+_HOME_EDGE_MS = 30 * 60_000
+_HOME_PAGES_PER_DAY = 20
 
 # What a person can say a visit did at the flap (`direction_labels`).
 DIRECTION_LABELS = ("entered", "left", "none", "cant_tell")
@@ -947,6 +954,15 @@ class Store:
               created_ts INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_direction_labels_start ON direction_labels(start_ts);
+            -- `home_corrections`: a person saying a cat is home or out, counted as a crossing
+            -- at `ts` (see `home_status`). Hand-made and keyed by time, so kept like the above.
+            CREATE TABLE IF NOT EXISTS home_corrections (
+              id     INTEGER PRIMARY KEY AUTOINCREMENT,
+              cat_id INTEGER NOT NULL,
+              ts     INTEGER NOT NULL,   -- ms epoch, compute clock (recv_ts axis)
+              state  TEXT    NOT NULL    -- home | out
+            );
+            CREATE INDEX IF NOT EXISTS idx_home_corrections_cat ON home_corrections(cat_id, ts);
             """
         )
         self._conn.commit()
@@ -1494,8 +1510,8 @@ class Store:
             # self-contained (no FK to `frames`), and the annotation tables' queue-dedup
             # keys on (`src_frame_id`, `src_recv_ts`) so a post-clear rowid reuse can't
             # collide (recv_ts advances) — see the annotation-tool + training-page +
-            # identification-gallery specs. `direction_labels` is kept for the same reason
-            # (hand-made, keyed by recv_ts and not by frame id).
+            # identification-gallery specs. `direction_labels` and `home_corrections` are kept for
+            # the same reason (hand-made, keyed by recv_ts and not by frame id).
             self._conn.execute("DELETE FROM mode_changes")
             # Drop purge spans for the SAME rowid-reuse reason as mode_changes/groups:
             # their [start_id, end_id] are frame ids, and a full clear resets ids from
@@ -4956,15 +4972,17 @@ class Store:
         cannot see a second cat. Not ``alarm_frames``: that needs a gallery match per
         frame, and direction does not depend on who the cat is. The join order is pinned
         (``CROSS JOIN`` from ``frames``, then ``analysis`` by its key) as in ``alarm_frames``.
+        The unary ``+`` keeps the planner on the id range: without it, it takes the motion
+        index and walks every motion frame ever stored (60 ms a visit). Pinned by a test.
         Read-only; one lock hold for the query, the box parsing is outside it.
         """
         with self._lock:
             rows = self._conn.execute(
                 "SELECT f.id, f.recv_ts, f.path, a.detail"
                 " FROM frames f CROSS JOIN analysis a"
-                " WHERE f.id >= ? AND f.id <= ? AND f.motion = 1"
+                " WHERE f.id >= ? AND f.id <= ? AND +f.motion = 1"
                 " AND a.frame_id = f.id AND a.analyzer = ? AND a.verdict = 1 AND a.score >= ?"
-                " ORDER BY f.recv_ts ASC, f.id ASC",
+                " ORDER BY +f.recv_ts ASC, f.id ASC",
                 (int(since_id), int(until_id), oracle, _ANNOTATE_MIN_CONF),
             ).fetchall()
         out: "list[tuple[int, int, str, list[list[float]]]]" = []
@@ -4993,6 +5011,7 @@ class Store:
         with_subject: bool = True,
         with_labels: bool = False,
         with_alarms: bool = False,
+        with_direction: bool = False,
         bridge_since_ms=_BRIDGE_SAVED,
     ) -> dict:
         """The user-facing activity feed: motion frames clustered into events, newest-first.
@@ -5083,6 +5102,9 @@ class Store:
         read for a key they never look at. A BOOLEAN, not a count — every consumer
         reduces it to yes-or-no, and ``EXISTS`` stops at a span's first row where
         ``COUNT`` would walk them all.
+
+        ``with_direction=True`` adds ``direction`` — ``entered`` | ``left`` | ``none`` |
+        ``unsure`` on an event named as one of our cats, ``None`` on every other.
 
         ``with_alarms=True`` adds ``alarms`` — the foreign-cat alarm episodes this visit
         SET OFF (see the user-visit-alarm-mark spec): the ``actions`` rows (``mode='on'``)
@@ -5429,6 +5451,8 @@ class Store:
         if model is None:
             for event in events:
                 event["identity"] = None
+                if with_direction:
+                    event["direction"] = None
             return {"events": events, "truncated": truncated}
 
         # One indexed read of the active model's identifications PER EVENT SPAN (see
@@ -5472,6 +5496,9 @@ class Store:
             # phantom, so it stays phantom-safe (unrecognized/motion_only).
             # No `subject` to promote when the caller skipped the classification.
             ident = event["identity"]
+            if with_direction:
+                ours = ident is not None and ident.get("is_resident")
+                event["direction"] = self._visit_direction(event)[0] if ours else None
             if (
                 with_subject
                 and ident is not None
@@ -8774,6 +8801,89 @@ class Store:
         else:
             truncated = True
         return events, truncated
+
+    # --- Who's home (docs/specs/2026-12-22-whos-home.md) ------------------------
+
+    def _visit_direction(self, event: dict) -> "tuple[str, float | None, float | None]":
+        """``(entered|left|none|unsure, first, last)`` for one feed event."""
+        frames = self.direction_frames(event["start_id"], event["end_id"])
+        if not frames:
+            return "unsure", None, None
+        size = direction.jpeg_size(os.path.join(self._media_root, native_relpath(frames[0][2])))
+        what, first, last = direction.guess_visit(frames, size)
+        return ("unsure", None, None) if what in direction.UNSURE else (what, first, last)
+
+    def home_status(self, now_ms: "int | None" = None) -> dict:
+        """Home or out for every active resident → ``{"incomplete", "cats": [...]}``.
+
+        A fold over the feed's own visits, so it cannot disagree with Activity. Reads the
+        last ``_HOME_DAYS[0]`` days, and the wider window only when some cat has too few
+        crossings there for the answer to be settled (``occupancy.fold``). A walk that could
+        not read its whole range reports nothing rather than a status from part of it.
+        """
+        now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        ours = [c["id"] for c in self.list_cats() if c["is_resident"] and c["active"]]
+        visits: "dict[tuple[int, int], tuple]" = {}     # guesses already made by the narrow pass
+        for days in _HOME_DAYS:
+            start = now_ms - days * 86_400_000
+            steps: "dict[int, list[tuple]]" = {cid: [] for cid in ours}
+            # Walk from a little earlier and drop what began before `start`, so the visit
+            # the window's edge cuts through is not judged on its tail alone.
+            lo, hi = self.resolve_ts_range(start - _HOME_EDGE_MS, now_ms)
+            if lo is not None and hi is not None and lo <= hi:
+                events, truncated = self._walk_events(
+                    lo, max_pages=_HOME_PAGES_PER_DAY * days, with_subject=False
+                )
+                if truncated:
+                    return {"incomplete": True,
+                            "cats": [{"cat_id": c, **occupancy.UNKNOWN} for c in ours]}
+                for e in events:
+                    cid = (e["identity"] or {}).get("cat_id")
+                    if cid not in steps or e["start_ts"] < start:
+                        continue
+                    key = (e["start_id"], e["end_id"])
+                    if key not in visits:
+                        visits[key] = self._visit_direction(e)
+                    # A crossing takes its place when the visit ended, so one that finishes after
+                    # a correction made mid-visit still counts. Any other visit keeps its start:
+                    # one already under way must not undo what a person just said.
+                    what = visits[key][0]
+                    at = e["end_ts"] if what in (direction.ENTERED, direction.LEFT) else e["start_ts"]
+                    steps[cid].append((at, (e["start_ts"], *visits[key])))
+            with self._lock:
+                fixes = self._conn.execute(
+                    "SELECT cat_id, ts, state FROM home_corrections WHERE ts >= ? AND ts <= ? ORDER BY id",
+                    (start, now_ms),
+                ).fetchall()
+            for cid, ts, state in fixes:
+                if cid in steps:
+                    steps[cid].append((ts, (ts, occupancy.CORRECTION, state, None)))
+            # Stable on time alone: at a tie the correction, appended last, wins.
+            folded = {c: occupancy.fold([s for _at, s in sorted(steps[c], key=lambda x: x[0])]) for c in ours}
+            if all(n >= 2 for _st, n in folded.values()):
+                break
+        return {"incomplete": False, "cats": [{"cat_id": c, **folded[c][0]} for c in ours]}
+
+    def set_home(self, cat_id: int, state: str, now_ms: "int | None" = None) -> None:
+        """Record a person's word that a resident is ``home`` or ``out`` as of now."""
+        if state not in occupancy.STATES:
+            raise ValueError(f"state must be one of {list(occupancy.STATES)}")
+        cat = next((c for c in self.list_cats() if c["id"] == int(cat_id)), None)
+        if cat is None:
+            raise KeyError(f"no such cat: {cat_id}")
+        if not (cat["is_resident"] and cat["active"]):
+            raise ValueError("only our own active cats have a home status")
+        ts = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT INTO home_corrections (cat_id, ts, state) VALUES (?, ?, ?)",
+                    (int(cat_id), ts, state),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     # --- Direction labels (admin Direction page) ---------------------------------
 

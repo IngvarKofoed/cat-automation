@@ -589,6 +589,12 @@ class CatUpdateRequest(BaseModel):
     active: "bool | None" = None
 
 
+class HomeRequest(BaseModel):
+    """Body of ``POST /api/cats/{id}/home``: ``home`` or ``out``, as of now."""
+
+    state: str
+
+
 class LabelFrame(BaseModel):
     """One visit frame in a ``POST /api/label`` body: which frame, its box, its quality.
 
@@ -2002,10 +2008,10 @@ def create_app(
         # `with_alarms=True` likewise (user-visit-alarm-mark spec): each event's `alarms`,
         # the foreign-cat alarm episodes that visit set off. The user page marks the card
         # and adds an Alarm line to the player; admin's feed ignores the key (its Start card
-        # is the alarm view).
+        # is the alarm view). `with_direction=True`: the arrow on one of our cats' visits.
         return store.events(
             since_id, until_id, min_frames=min_frames, limit=limit,
-            with_labels=True, with_alarms=True,
+            with_labels=True, with_alarms=True, with_direction=True,
         )
 
     @app.get("/api/events/stream")
@@ -2934,6 +2940,22 @@ def create_app(
             "has_model": model is not None,
             "uncalibrated": model is not None and model["threshold"] is None,
         }
+
+    @app.get("/api/cats/home")
+    def api_cats_home():
+        # Not part of the overview: Activity and Visits fetch that for photos and should
+        # not pay for this walk.
+        return store.home_status()
+
+    @app.post("/api/cats/{cat_id}/home")
+    def api_cats_home_set(cat_id: int, req: HomeRequest):
+        try:
+            store.set_home(cat_id, req.state)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc.args[0]))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return next(c for c in store.home_status()["cats"] if c["cat_id"] == cat_id)
 
     @app.get("/api/cats/{cat_id}/avatar")
     def api_cats_avatar(cat_id: int):

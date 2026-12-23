@@ -69,7 +69,9 @@ first — prove the hard thing before automating the door:
   enough to answer the real question — *can we tell our cats apart at all?* The
   door is untouched. The one actuator built so far is **sound**, and it is opt-in:
   with its switch On (off by default), a foreign cat at the door sets off an alarm
-  through the Pi's speaker (see *Deterrence*).
+  through the Pi's speaker (see *Deterrence*). **Who's home** is shown, not acted on: a
+  best guess at whether each of our cats is in or out, which says when it may be wrong
+  and which a person can correct.
 - **Later: act.** Once identification is trustworthy, lean on enter/leave
   tracking, then add the remaining physical responses (lock, light) together with
   the access-decision policy they need.

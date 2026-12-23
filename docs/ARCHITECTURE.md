@@ -344,10 +344,16 @@ empty. *Planned* — the IR camera is not yet fitted.
   in/out geometry within it.)*
 - A **track** (stage 5) gives the cat's path over time. Its crossing of the zone
   yields *enter* or *leave* with a direction confidence.
-- **Under test:** a simpler guess, from where the cat was first and last seen against the
-  flap's edge of the frame (`compute.tools.direction_replay`). The admin workbench's
-  *Direction* page plays each visit for a person to label, and scores the guess against
-  those labels. Nothing uses the guess until it passes.
+- **As built**, with no zone or tracker yet: a visit's direction is guessed from where the
+  cat was first and last seen against the flap's edge of the frame
+  (`compute/tracking/direction.py`). Measured at 93% of labelled visits; it says *unsure* when
+  two cats share a visit. The admin workbench's *Direction* page plays visits for a person to
+  label and scores the guess against those labels. Only the user app's display uses it.
+- **Occupancy as built** is worked out on read, not from stored transitions
+  (`Store.home_status`, `compute/tracking/occupancy.py`): for each resident, a fold over the
+  feed's own visits and any hand correction (`home_corrections`). The newest crossing wins, and
+  the answer carries a doubt when the record does not add up. It reads the last 2 days, and
+  up to 14 when a cat has fewer than two crossings in them. Nothing acts on it.
 - Tracking also prevents double-counting: one visit = one track = one
   transition, no matter how many frames the cat appears in.
 - **Low frame rate matters here.** At ~5 fps a crossing may be only a handful of
@@ -578,6 +584,8 @@ Core entities (storage-agnostic):
   `unknown`, `confidence`, `model_version`.
 - **Transition** — a directional crossing: `cat_id` (or unknown), `direction`
   (enter/leave), `timestamp`, `direction_confidence`, source track.
+- **Home correction** — a person saying a resident is home or out, counted as a crossing at that
+  moment. Keyed by cat and time; survives `clear()` and eviction.
 - **Occupancy** — derived per-resident current state: `in`/`out`,
   `last_transition`.
 - **Action** — something the system did: `type` (lock/unlock/sound/light/notify),

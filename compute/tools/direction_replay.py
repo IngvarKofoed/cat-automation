@@ -34,10 +34,11 @@ from datetime import date, datetime, timedelta
 from compute.collection.store import _BRIDGE_MAX_GAP_MS, Store, native_relpath
 from compute.tools.alarm_replay import _PAGES_PER_DAY, _local_midnight_ms
 from compute.tools.diagnose_misses import _build_store, _resolve_root
+from compute.tracking.direction import (
+    BAND, EDGE, ENTERED, LEFT, NONE, UNSURE, UNSURE_IMG, UNSURE_ONE, UNSURE_TWO,
+    guess, guess_visit, jpeg_size,
+)
 
-EDGE = "bottom"
-BAND = 0.15
-NEST_FRAC = 0.8
 MATCH_TOL_MS = 5000
 SWEEP_BANDS = tuple(round(0.05 * k, 2) for k in range(1, 9))   # 0.05 .. 0.40
 ACC_MIN = 0.90
@@ -51,12 +52,7 @@ _DAY_MS = 86_400_000
 _STRADDLE_LOOKBACK_MS = 30 * 60_000   # walk this far before the first midnight and past the last
 CANT_TELL = "cant_tell"               # a saved label that is reviewed but never scored
 
-ENTERED, LEFT, NONE = "entered", "left", "none"
 LABELS = (ENTERED, LEFT, NONE)
-UNSURE_TWO = "unsure (two cats)"
-UNSURE_ONE = "unsure (one frame)"
-UNSURE_IMG = "unsure (no image)"
-UNSURE = (UNSURE_TWO, UNSURE_ONE, UNSURE_IMG)
 GUESSES = (ENTERED, LEFT, NONE) + UNSURE
 NO_BOXES = "no cat boxes"
 
@@ -65,68 +61,6 @@ PASS, FAIL, NOT_ENOUGH = "PASS", "FAIL", "NOT ENOUGH LABELS"
 
 class ReplayRefused(Exception):
     """The range or labels cannot be answered honestly; the message says why."""
-
-
-# --- the guess (pure) ---------------------------------------------------------------
-
-
-def edge_distance(box, w: float, h: float, edge: str) -> float:
-    """Distance of the box side nearest ``edge`` from that edge, as a fraction of the frame."""
-    x1, y1, x2, y2 = (float(v) for v in box[:4])
-    if edge == "bottom":
-        d = 1.0 - y2 / h
-    elif edge == "top":
-        d = y1 / h
-    elif edge == "left":
-        d = x1 / w
-    elif edge == "right":
-        d = 1.0 - x2 / w
-    else:
-        raise ValueError(f"unknown edge {edge!r}")
-    return min(1.0, max(0.0, d))
-
-
-def _area(b) -> float:
-    return max(0.0, float(b[2]) - float(b[0])) * max(0.0, float(b[3]) - float(b[1]))
-
-
-def same_cat(a, b) -> bool:
-    """One box nested in the other: the intersection covers >= 80% of the smaller box."""
-    iw = min(a[2], b[2]) - max(a[0], b[0])
-    ih = min(a[3], b[3]) - max(a[1], b[1])
-    inter = max(0.0, iw) * max(0.0, ih)
-    smaller = min(_area(a), _area(b))
-    if smaller <= 0:
-        return True   # a degenerate box cannot be a second cat
-    return inter >= NEST_FRAC * smaller
-
-
-def two_cats(boxes) -> bool:
-    return any(
-        not same_cat(boxes[i], boxes[j])
-        for i in range(len(boxes)) for j in range(i + 1, len(boxes))
-    )
-
-
-def _best(boxes):
-    return max(boxes, key=lambda b: b[4])
-
-
-def guess(frames, w: float, h: float, edge: str, band: float):
-    """``(guess, first_distance, last_distance)`` over ``frames`` — ``(id, ts, path, boxes)``
-    oldest first. Distances are ``None`` when the guess is unsure before they are read."""
-    if any(two_cats(f[3]) for f in frames):
-        return UNSURE_TWO, None, None
-    if len(frames) < 2:
-        return UNSURE_ONE, None, None
-    first = edge_distance(_best(frames[0][3]), w, h, edge)
-    last = edge_distance(_best(frames[-1][3]), w, h, edge)
-    in_first, in_last = first <= band, last <= band
-    if not in_first and in_last:
-        return ENTERED, first, last
-    if in_first and not in_last:
-        return LEFT, first, last
-    return NONE, first, last
 
 
 # --- labels -------------------------------------------------------------------------
@@ -363,19 +297,6 @@ class Report:
     reasons: list = field(default_factory=list)
 
 
-def _image_size(store: Store, rel_path: str) -> "tuple[int, int] | None":
-    """``(W, H)`` of a stored JPEG, or ``None`` when missing or unreadable."""
-    import cv2
-
-    try:
-        img = cv2.imread(os.path.join(store._media_root, native_relpath(rel_path)))
-    except Exception:
-        return None
-    if img is None:
-        return None
-    return int(img.shape[1]), int(img.shape[0])
-
-
 def replay(store: Store, since: date, until: date, *, edge: str = EDGE, band: float = BAND,
            labels: "list[Label] | None" = None, saved: "list[dict] | None" = None,
            now_ms: "int | None" = None) -> Report:
@@ -432,11 +353,8 @@ def replay(store: Store, since: date, until: date, *, edge: str = EDGE, band: fl
         if not v.frames:
             continue
         v.frames.sort(key=lambda f: (f[1], f[0]))
-        v.wh = _image_size(store, v.frames[0][2])
-        if v.wh is None:
-            v.guess = UNSURE_IMG
-        else:
-            v.guess, v.first, v.last = guess(v.frames, v.wh[0], v.wh[1], edge, band)
+        v.wh = jpeg_size(os.path.join(store._media_root, native_relpath(v.frames[0][2])))
+        v.guess, v.first, v.last = guess_visit(v.frames, v.wh, edge, band)
     for v in visits:
         report.totals[v.guess if v.cat_visit else NO_BOXES] += 1
 

@@ -13,7 +13,11 @@ Frames are built directly as ``StreamFrame`` (no cv2/model/network), matching
 from __future__ import annotations
 
 import asyncio
+import re
+from pathlib import Path
 
+import cv2
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -93,6 +97,50 @@ def test_apple_touch_icon_served(api_client, path):
     assert resp.headers["content-type"] == "image/png"
     assert "max-age" in resp.headers.get("cache-control", "")
     assert resp.content[:8] == b"\x89PNG\r\n\x1a\n"  # real PNG magic
+    img = cv2.imdecode(np.frombuffer(resp.content, np.uint8), cv2.IMREAD_UNCHANGED)
+    assert img.shape == (180, 180, 3)
+
+
+def test_apple_touch_icon_ignores_cache_bust_query(api_client):
+    client, _store = api_client
+    bare = client.get("/apple-touch-icon.png")
+    busted = client.get("/apple-touch-icon.png?v=2")
+    assert busted.status_code == 200
+    assert busted.headers["content-type"] == "image/png"
+    assert busted.content == bare.content
+
+
+_WEB = Path(__file__).resolve().parents[1] / "api" / "web"
+
+
+def _icon_link(html: str) -> str:
+    return re.search(r'<link rel="icon"[^>]*>', html).group(0)
+
+
+def test_user_shell_links_versioned_touch_icon(api_client):
+    client, _store = api_client
+    assert 'href="/apple-touch-icon.png?v=2"' in client.get("/").text
+
+
+def test_user_favicon_is_new_mark(api_client):
+    client, _store = api_client
+    icon = _icon_link(client.get("/").text)
+    assert "linearGradient" in icon
+    assert "%235ab0fa" in icon
+    assert "%23cf801f" not in icon
+
+
+def test_admin_favicon_unchanged():
+    html = (_WEB / "admin-next" / "index.html").read_text(encoding="utf-8")
+    assert _icon_link(html) == '<link rel="icon" href="data:," />'
+
+
+def test_touch_icon_source_committed(api_client):
+    client, _store = api_client
+    src = _WEB / "user" / "apple-touch-icon-source.png"
+    assert src.is_file()
+    assert cv2.imread(str(src), cv2.IMREAD_UNCHANGED).shape == (1254, 1254, 3)
+    assert client.get("/apple-touch-icon-source.png").status_code != 200
 
 
 def test_events_stream_connects_and_pushes_on_new_motion(api_client, monkeypatch):

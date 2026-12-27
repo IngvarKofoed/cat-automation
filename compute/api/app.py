@@ -2237,7 +2237,17 @@ def create_app(
             "sounds": snap.get("sounds") or [],
             "playing": snap.get("playing"),
             "last_error": snap.get("last_error"),
+            "lock": _deterrent_lock(),
         }
+
+    def _deterrent_lock() -> dict:
+        # Whether the alarm can release the drop mechanism. Asked only of a Pi that just answered, so an
+        # unreachable one still costs a single timeout. A Pi older than the lock answers 404.
+        try:
+            snap = client.get_lock()
+        except Exception as exc:  # noqa: BLE001 - EdgeUnavailable, or a client without a lock
+            return {"available": False, "error": str(exc) or exc.__class__.__name__}
+        return {k: snap.get(k) for k in ("available", "locked", "lock_in_s", "pc_allowed", "error")}
 
     @app.get("/api/deterrent")
     def api_deterrent():

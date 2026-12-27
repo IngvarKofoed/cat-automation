@@ -60,6 +60,7 @@ import threading
 from dataclasses import dataclass
 
 from compute.collection.store import Store
+from compute.learning.alarm_drop import AlarmDrop
 
 logger = logging.getLogger(__name__)
 
@@ -465,6 +466,8 @@ class Alarm:
         # last_played (the clip last heard, None until one is), next_due_ms, clips_played,
         # clips_failed, pi_disabled, last_error.
         self._episode: "dict | None" = None
+        # Releases the drop mechanism for the running episode; a fresh one per episode.
+        self._drop = AlarmDrop(sound)
         # When the previous episode ended. A new start counts only frames received after
         # it: at "gone" the vote can still hold the departed cat's last frames, which would
         # otherwise re-start the alarm in the same tick. SEEDED from the log, because the
@@ -612,6 +615,7 @@ class Alarm:
                 "pi_disabled": False,
                 "last_error": None,
             }
+            self._drop = AlarmDrop(self._sound)
         logger.info(
             "foreign-cat alarm STARTED (action %d, %s): %s%s, %d counted frames, %d votes, distance %.3f",
             action_id, decision.trigger, decision.verdict,
@@ -702,6 +706,10 @@ class Alarm:
             action_id = episode["action_id"]
         if update:
             self._store.update_action(action_id, update)
+        if outcome.status == "played":
+            # After the clip, so the noise never waits on the drop. A test play does not come
+            # through here, so trying a sound never releases it.
+            self._drop.clip_played(outcome.duration_s)
 
     def _advance(self, episode: dict, played: bool) -> None:
         """Drop the clip just asked for; deal a fresh round once this one is spent. Caller
@@ -744,3 +752,4 @@ class Alarm:
             episode["action_id"], reason, (now_ms - episode["started_ms"]) / 1000.0,
             episode["clips_played"], episode["clips_failed"],
         )
+        self._drop.finish()

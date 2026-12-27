@@ -67,10 +67,10 @@ first — prove the hard thing before automating the door:
 - **Phase 1 (now): see and learn.** Get images off the camera, get clipping and
   background/reference handling working, collect and annotate a dataset, and train
   enough to answer the real question — *can we tell our cats apart at all?* The
-  door can be locked and unlocked by hand, but the system never does it by itself. The one
-  actuator it drives is **sound**, and it is opt-in:
+  door is untouched. The first actuator built is **sound**, and it is opt-in:
   with its switch On (off by default), a foreign cat at the door sets off an alarm
-  through the Pi's speaker (see *Deterrence*). **Who's home** is shown, not acted on: a
+  through the Pi's speaker (see *Deterrence*). The alarm can also release a **drop
+  mechanism** at the door, if a switch on the Pi allows it. **Who's home** is shown, not acted on: a
   best guess at whether each of our cats is in or out, which says when it may be wrong
   and which a person can correct.
 - **Later: act.** Once identification is trustworthy, lean on enter/leave

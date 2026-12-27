@@ -1098,11 +1098,13 @@
             <!-- No <b> in here: the picker styles every b in a button as its block title. -->
             <span>A named neighbour or an unknown cat at the door plays the alarm clips on
               the Pi in random order, never one twice running, opening with one of the three
-              shortest (alarm4–6), until it has been gone 3 s. Any stage.</span>
+              shortest (alarm4–6), until it has been gone 3 s. A locked drop mechanism is
+              released while it sounds, and locks again 10 s after the last clip. Any stage.</span>
           </button>
         </div>
         <p id="alarmModeNote" class="note"></p>
         <div class="wrow"><span class="wk">Pi speaker</span><span id="alarmPi" class="note">…</span></div>
+        <div class="wrow"><span class="wk">Drop mechanism</span><span id="alarmDrop" class="note">…</span></div>
         <div class="wrow"><span class="wk">Gallery</span><span id="alarmGallery" class="note">…</span></div>
         <div class="wrow"><span class="wk">Now</span><span id="alarmNow" class="note">…</span></div>
         <div class="row" style="margin-top:10px">
@@ -1115,7 +1117,7 @@
           <span id="alarmTestNote" class="note grow"></span>
         </div>
         <p class="hint">A test plays in either mode — it is deliberate — through the whole
-          compute → Pi path, and logs a <b>test</b> row below. The Pi still refuses it while
+          compute → Pi path, and logs a <b>test</b> row below. It never releases the drop mechanism. The Pi still refuses it while
           a clip is playing or while sound is disabled there.</p>
         <div id="alarmLog" class="qwrap"></div>
         <p class="hint">The last 20 alarms and tests. This is where to check whether it ever
@@ -1274,6 +1276,22 @@
       }
       if (pi.reachable && pi.last_error) { if (piCls === 'note') piCls = 'note warn'; piTxt += ' · last error: ' + pi.last_error; }
       const pn = $('#alarmPi', view); pn.className = piCls; pn.textContent = piTxt;
+
+      // The drop mechanism. Never a blocker: the alarm sounds with or without it.
+      const fn = $('#alarmDrop', view), lk = pi.lock;
+      if (!pi.reachable || !lk) { fn.className = 'note'; fn.textContent = '—'; }
+      else if (!lk.available) {
+        fn.className = 'note warn'; fn.textContent = 'The alarm cannot release it — ' + (lk.error || 'no lock on the Pi');
+      } else if (!lk.pc_allowed) {
+        fn.className = 'note warn';
+        fn.textContent = 'The alarm will not release it — "PC may control the lock" is off on the Pi\'s config page.';
+      } else {
+        fn.className = 'note';
+        fn.textContent = 'The alarm releases it · '
+          + (lk.locked === null ? 'state not known' : lk.locked ? 'locked' : 'unlocked')
+          + (lk.lock_in_s !== null ? ` · locking in ${Math.ceil(lk.lock_in_s)} s` : '');
+        if (lk.error) { fn.className = 'note warn'; fn.textContent += ' · ' + lk.error; }
+      }
 
       // The gallery. Uncalibrated means every cat reads unknown, so nothing may start one.
       const gn = $('#alarmGallery', view);

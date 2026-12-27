@@ -26,7 +26,7 @@ from typing import Callable
 import cv2
 from flask import Flask, Response, jsonify, request, send_from_directory
 
-from edge.actuators.door_lock import PC, PERSON, DoorLock, LockRefused
+from edge.actuators.drop_lock import PC, PERSON, DropLock, LockRefused
 from edge.actuators.gpio import GpioOutputs, GpioUnavailable
 from edge.actuators.servo import Servo, ServoUnavailable
 from edge.actuators.sound import SoundError, SoundPlayer
@@ -520,12 +520,12 @@ def create_app(
     if servo_owned:
         atexit.register(servo.close)
 
-    # The flap lock is two positions of that servo, plus a delayed lock. Every servo move
+    # The drop mechanism's lock is two positions of that servo, plus a delayed lock. Every servo move
     # goes through it, so the newest command always cancels a pending one.
-    door_lock = DoorLock(servo)
-    door_lock.allow_pc(state["lock_pc_allowed"])
-    app.door_lock = door_lock
-    atexit.register(door_lock.close)
+    drop_lock = DropLock(servo)
+    drop_lock.allow_pc(state["lock_pc_allowed"])
+    app.drop_lock = drop_lock
+    atexit.register(drop_lock.close)
 
     def read_night_light() -> dict:
         # The live night_light config, snapshotted under the lock, handed to the
@@ -1127,7 +1127,7 @@ def create_app(
         if not isinstance(body, dict) or not _is_number(body.get("angle")):
             return jsonify(error="body must be an object with a numeric 'angle'"), 400
         try:
-            door_lock.move(body["angle"])
+            drop_lock.move(body["angle"])
         except ValueError as e:
             return jsonify(error=str(e)), 400
         except ServoUnavailable as e:
@@ -1136,12 +1136,12 @@ def create_app(
 
     @app.get("/api/lock")
     def lock_state():
-        # {available, locked, by, lock_in_s, pc_allowed, error}. `locked` is null when unknown.
-        return jsonify(door_lock.status())
+        # {available, locked, by, lock_in_s, lock_in_by, pc_allowed, error}. `locked` is null when unknown.
+        return jsonify(drop_lock.status())
 
     @app.post("/api/lock")
     def lock_set():
-        # Lock or unlock the flap. Body: {"locked": bool, "delay_s": seconds, "by": who}.
+        # Lock or unlock the drop mechanism. Body: {"locked": bool, "delay_s": seconds, "by": who}.
         # The delay is optional and only for locking; the Pi counts it, and any newer command
         # cancels it. A caller that does not say it is a "person" counts as the PC, so the
         # PC's rules can't be skipped by forgetting the field: 423 while the PC is switched
@@ -1159,16 +1159,16 @@ def create_app(
             return jsonify(error="'by' must be 'pc' or 'person'"), 400
         try:
             if body["locked"]:
-                door_lock.lock(delay_s, by)
+                drop_lock.lock(delay_s, by)
             else:
-                door_lock.unlock(by)
+                drop_lock.unlock(by)
         except LockRefused as e:
             return jsonify(error=str(e)), e.status
         except ValueError as e:
             return jsonify(error=str(e)), 400
         except ServoUnavailable as e:
             return jsonify(error=str(e)), 503
-        return jsonify(door_lock.status())
+        return jsonify(drop_lock.status())
 
     # One switch change at a time: two at once (a double click) could garble the settings
     # file, or leave it disagreeing with the live switch.
@@ -1187,7 +1187,7 @@ def create_app(
             if not allowed:
                 with lock:
                     state["lock_pc_allowed"] = False
-                door_lock.allow_pc(False)
+                drop_lock.allow_pc(False)
             with lock:
                 next_config = _config_snapshot_locked()
                 next_config["lock_pc_allowed"] = allowed
@@ -1197,8 +1197,8 @@ def create_app(
                 return jsonify(error=f"failed to persist the lock setting: {e}"), 500
             with lock:
                 state["lock_pc_allowed"] = allowed
-            door_lock.allow_pc(allowed)
-        return jsonify(door_lock.status())
+            drop_lock.allow_pc(allowed)
+        return jsonify(drop_lock.status())
 
     return app
 

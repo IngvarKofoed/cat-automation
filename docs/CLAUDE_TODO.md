@@ -17,6 +17,3 @@ is not a record of anything; `docs/changelog/` is. A line you add here is read a
   sounded at him through the vote itself. Fix by labelling his sits and rebuilding, or by not
   counting a still cat's near-identical frames as many votes. Surfaced by
   `2026-12-14-alarm-takeover-net-off`.
-- **The flap lock does not unlock when the PC is lost** — `docs/ARCHITECTURE.md` promises that revert so
-  an outage never shuts a resident out, but the lock stays as last set. It matters once the PC locks the
-  flap itself. Surfaced by `2026-12-27-door-lock-control`.

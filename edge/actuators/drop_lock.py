@@ -1,4 +1,4 @@
-"""The cat flap's lock: two named positions of the servo, and a delayed lock.
+"""The drop mechanism's lock: two named positions of the servo, and a delayed lock.
 
 The Pi decides nothing. The config page or the compute asks for a state, and the newest
 request always wins: a lock, an unlock or a hand move of the servo cancels a delayed lock
@@ -10,11 +10,11 @@ unknown: before the first command after a start, and when the arm was moved by h
 some other angle. Starting the edge does not move the lock.
 
 Commands come from a ``PERSON`` (the config page) or the ``PC`` (any other API caller). The PC
-is held to two extra rules, so that a fault there cannot take the flap over:
+is held to two extra rules, so that a fault there cannot take the mechanism over:
 
 - it is refused altogether while the page's "PC may control the lock" switch is off;
 - it may not LOCK within ``PC_LOCK_GAP_S`` of the arm's last movement, which bounds a
-  lock/unlock loop. It may always unlock at once: a cat waiting must never be held up.
+  lock/unlock loop. It may always unlock at once: the drop is what the alarm is waiting for.
 """
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ class LockRefused(Exception):
         self.status = status
 
 
-class DoorLock:
+class DropLock:
     def __init__(self, servo: Servo) -> None:
         self._servo = servo
         self._lock = threading.Lock()
@@ -57,20 +57,23 @@ class DoorLock:
         self._failed: "str | None" = None  # why the last delayed lock did not happen
 
     def status(self) -> dict:
-        """``{available, locked, by, lock_in_s, pc_allowed, error}``.
+        """``{available, locked, by, lock_in_s, lock_in_by, pc_allowed, error}``.
 
-        ``by`` is who set the current state; ``lock_in_s`` is null with no lock pending.
+        ``by`` is who set the current state; ``lock_in_s`` and ``lock_in_by`` (who asked for
+        it) are null with no lock pending.
         ``error`` is why there is no servo, or why the last delayed lock failed.
         """
         with self._lock:
             servo = self._servo.status()
             left = max(0.0, self._due - time.monotonic()) if self._pending else None
+            pending_by = self._pending_by if self._pending else None
             by, pc_allowed, failed = self._by, self._pc_allowed, self._failed
         return {
             "available": servo["available"],
             "locked": {LOCKED_ANGLE: True, UNLOCKED_ANGLE: False}.get(servo["angle"]),
             "by": by,
             "lock_in_s": None if left is None else round(left, 1),
+            "lock_in_by": pending_by,
             "pc_allowed": pc_allowed,
             "error": servo["error"] or failed,
         }
@@ -83,7 +86,7 @@ class DoorLock:
                 self._cancel()
 
     def lock(self, delay_s: float = 0, by: str = PERSON) -> None:
-        """Lock now, or after ``delay_s``; until then the flap stays as it is.
+        """Lock now, or after ``delay_s``; until then the mechanism stays as it is.
 
         Raises ``ValueError`` for a delay out of range, ``ServoUnavailable`` with no servo,
         and ``LockRefused`` for a PC command against the rules.

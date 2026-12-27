@@ -1,4 +1,4 @@
-"""Tests for the flap lock: its two positions, the delayed lock, and /api/lock."""
+"""Tests for the drop mechanism's lock: its two positions, the delayed lock, and /api/lock."""
 from __future__ import annotations
 
 import json
@@ -6,8 +6,8 @@ import time
 
 import pytest
 
-from edge.actuators import door_lock
-from edge.actuators.door_lock import PC, DoorLock, LockRefused
+from edge.actuators import drop_lock
+from edge.actuators.drop_lock import PC, DropLock, LockRefused
 from edge.actuators.servo import Servo, ServoUnavailable
 from edge.capture.fake_source import FakeCaptureSource
 from edge.server.app import create_app
@@ -38,8 +38,8 @@ def servo(backend, monkeypatch):
 
 
 @pytest.fixture
-def door(servo):
-    d = DoorLock(servo)
+def drop(servo):
+    d = DropLock(servo)
     yield d
     d.close()
 
@@ -50,7 +50,7 @@ def client(servo, tmp_path, monkeypatch):
     app = create_app(source_factory=FakeCaptureSource, start_grabber=False,
                      start_scheduler=False, servo=servo)
     yield app.test_client()
-    app.door_lock.close()
+    app.drop_lock.close()
 
 
 def _wait_for(check):
@@ -60,83 +60,83 @@ def _wait_for(check):
         time.sleep(0.01)
 
 
-def test_lock_and_unlock_positions(door, backend):
-    assert door.status() == {"available": True, "locked": None, "by": None,
-                             "lock_in_s": None, "pc_allowed": False, "error": None}
+def test_lock_and_unlock_positions(drop, backend):
+    assert drop.status() == {"available": True, "locked": None, "by": None,
+                             "lock_in_s": None, "lock_in_by": None, "pc_allowed": False, "error": None}
     assert backend.writes == []  # starting does not move the lock
-    door.lock()
-    assert door.status()["locked"] is True
-    door.unlock()
-    assert door.status()["locked"] is False
+    drop.lock()
+    assert drop.status()["locked"] is True
+    drop.unlock()
+    assert drop.status()["locked"] is False
     assert backend.writes == [90, 160]
-    door.move(120)
-    assert door.status()["locked"] is None
+    drop.move(120)
+    assert drop.status()["locked"] is None
 
 
-def test_delayed_lock_waits_then_locks(door, backend):
-    door.unlock()
-    door.lock(0.2)
-    s = door.status()
+def test_delayed_lock_waits_then_locks(drop, backend):
+    drop.unlock()
+    drop.lock(0.2)
+    s = drop.status()
     assert s["locked"] is False and 0 < s["lock_in_s"] <= 0.2
     assert backend.writes == [160]
-    _wait_for(lambda: door.status()["locked"])
-    assert door.status()["lock_in_s"] is None
+    _wait_for(lambda: drop.status()["locked"])
+    assert drop.status()["lock_in_s"] is None
     assert backend.writes == [160, 90]
 
 
 @pytest.mark.parametrize("command,angle", [
     (lambda d: d.unlock(), 160), (lambda d: d.lock(), 90), (lambda d: d.move(120), 120)])
-def test_newer_command_cancels_delayed_lock(door, backend, command, angle):
-    door.lock(0.1)
-    command(door)
-    assert door.status()["lock_in_s"] is None
+def test_newer_command_cancels_delayed_lock(drop, backend, command, angle):
+    drop.lock(0.1)
+    command(drop)
+    assert drop.status()["lock_in_s"] is None
     time.sleep(0.3)
     assert backend.writes == [angle]
 
 
-def test_refused_angle_leaves_a_delayed_lock(door, backend):
-    door.lock(60)
+def test_refused_angle_leaves_a_delayed_lock(drop, backend):
+    drop.lock(60)
     with pytest.raises(ValueError):
-        door.move(500)
-    assert door.status()["lock_in_s"] > 50 and backend.writes == []
+        drop.move(500)
+    assert drop.status()["lock_in_s"] > 50 and backend.writes == []
 
 
-def test_unlock_beats_a_delayed_lock_already_firing(door, backend):
-    door.lock(60)
-    firing = door._pending
-    door.unlock()
-    door._lock_due(firing)
+def test_unlock_beats_a_delayed_lock_already_firing(drop, backend):
+    drop.lock(60)
+    firing = drop._pending
+    drop.unlock()
+    drop._lock_due(firing)
     assert backend.writes == [160]
 
 
-def test_failed_delayed_lock_is_reported_until_the_next_move(door, backend, monkeypatch):
-    door.unlock()
+def test_failed_delayed_lock_is_reported_until_the_next_move(drop, backend, monkeypatch):
+    drop.unlock()
 
     def fail(angle):
         raise OSError("Input/output error")
 
     with monkeypatch.context() as m:
         m.setattr(backend, "write", fail)
-        door.lock(0.01)
-        _wait_for(lambda: door.status()["error"])
-    s = door.status()
+        drop.lock(0.01)
+        _wait_for(lambda: drop.status()["error"])
+    s = drop.status()
     assert s["locked"] is False and s["lock_in_s"] is None and "Input/output" in s["error"]
-    door.lock()
-    assert door.status()["error"] is None
+    drop.lock()
+    assert drop.status()["error"] is None
 
 
-def test_second_delayed_lock_restarts_the_count(door):
-    door.lock(5)
-    door.lock(60)
-    assert door.status()["lock_in_s"] > 50
+def test_second_delayed_lock_restarts_the_count(drop):
+    drop.lock(5)
+    drop.lock(60)
+    assert drop.status()["lock_in_s"] > 50
 
 
 def test_delayed_lock_refused_at_once_without_a_servo(servo):
     servo.close()
-    door = DoorLock(servo)
+    drop = DropLock(servo)
     with pytest.raises(ServoUnavailable):
-        door.lock(10)
-    assert door.status()["lock_in_s"] is None
+        drop.lock(10)
+    assert drop.status()["lock_in_s"] is None
 
 
 def test_routes(client, backend):
@@ -171,62 +171,74 @@ def test_route_503_without_a_servo(client, servo):
 # --- the PC's extra rules ---
 
 
-def test_pc_refused_until_allowed(door, backend):
-    for command in (lambda: door.lock(by=PC), lambda: door.lock(10, by=PC),
-                    lambda: door.unlock(by=PC)):
+def test_pc_refused_until_allowed(drop, backend):
+    for command in (lambda: drop.lock(by=PC), lambda: drop.lock(10, by=PC),
+                    lambda: drop.unlock(by=PC)):
         with pytest.raises(LockRefused) as e:
             command()
         assert e.value.status == 423
     assert backend.writes == []
-    door.allow_pc(True)
-    door.unlock(by=PC)
-    assert backend.writes == [160] and door.status()["by"] == "pc"
+    drop.allow_pc(True)
+    drop.unlock(by=PC)
+    assert backend.writes == [160] and drop.status()["by"] == "pc"
 
 
-def test_pc_loop_is_bounded_but_unlock_is_never_held_up(door, backend):
-    door.allow_pc(True)
+def test_pc_loop_is_bounded_but_unlock_is_never_held_up(drop, backend):
+    drop.allow_pc(True)
     refused = 0
     for _ in range(50):
-        door.unlock(by=PC)
+        drop.unlock(by=PC)
         for delay in (0, 0.01):  # a tiny delay is no way round it
             try:
-                door.lock(delay, by=PC)
+                drop.lock(delay, by=PC)
             except LockRefused as e:
                 assert e.status == 429
                 refused += 1
     assert refused == 100 and set(backend.writes) == {160}
-    door.lock()  # a person is not limited
-    door.unlock(by=PC)
+    drop.lock()  # a person is not limited
+    drop.unlock(by=PC)
     assert backend.writes[-2:] == [90, 160]
 
 
-def test_pc_unlock_then_delayed_lock(door, monkeypatch, backend):
-    monkeypatch.setattr(door_lock, "PC_LOCK_GAP_S", 0.1)
-    door.allow_pc(True)
-    door.unlock(by=PC)
-    door.lock(0.2, by=PC)
-    _wait_for(lambda: door.status()["locked"])
-    assert backend.writes == [160, 90] and door.status()["by"] == "pc"
-    door.lock(by=PC)  # already locked: nothing moves, so nothing to refuse
+def test_pc_unlock_then_delayed_lock(drop, monkeypatch, backend):
+    monkeypatch.setattr(drop_lock, "PC_LOCK_GAP_S", 0.1)
+    drop.allow_pc(True)
+    drop.unlock(by=PC)
+    drop.lock(0.2, by=PC)
+    _wait_for(lambda: drop.status()["locked"])
+    assert backend.writes == [160, 90] and drop.status()["by"] == "pc"
+    drop.lock(by=PC)  # already locked: nothing moves, so nothing to refuse
 
 
-def test_refused_pc_lock_leaves_a_persons_delayed_lock(door):
-    door.allow_pc(True)
-    door.unlock()
-    door.lock(60)
+def test_status_says_who_asked_for_the_delayed_lock(drop):
+    drop.allow_pc(True)
+    drop.unlock(by=PC)
+    drop.lock(60)
+    s = drop.status()
+    assert s["by"] == "pc" and s["lock_in_by"] == "person"
+    drop.lock(60, by=PC)
+    assert drop.status()["lock_in_by"] == "pc"
+    drop.unlock()
+    assert drop.status()["lock_in_by"] is None
+
+
+def test_refused_pc_lock_leaves_a_persons_delayed_lock(drop):
+    drop.allow_pc(True)
+    drop.unlock()
+    drop.lock(60)
     with pytest.raises(LockRefused):
-        door.lock(by=PC)
-    assert door.status()["lock_in_s"] > 50
+        drop.lock(by=PC)
+    assert drop.status()["lock_in_s"] > 50
 
 
-def test_switching_the_pc_off_drops_only_its_own_delayed_lock(door):
-    door.allow_pc(True)
-    door.lock(60, by=PC)
-    door.allow_pc(False)
-    assert door.status()["lock_in_s"] is None
-    door.lock(60)
-    door.allow_pc(False)
-    assert door.status()["lock_in_s"] > 50
+def test_switching_the_pc_off_drops_only_its_own_delayed_lock(drop):
+    drop.allow_pc(True)
+    drop.lock(60, by=PC)
+    drop.allow_pc(False)
+    assert drop.status()["lock_in_s"] is None
+    drop.lock(60)
+    drop.allow_pc(False)
+    assert drop.status()["lock_in_s"] > 50
 
 
 def test_pc_switch_route_persists_and_unmarked_callers_are_the_pc(client, servo, tmp_path):

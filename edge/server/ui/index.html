@@ -428,7 +428,7 @@
     </div>
 
     <div class="controls">
-        <h2>Door lock</h2>
+        <h2>Drop mechanism</h2>
         <p id="lockStatus" class="gpio-note" role="status">—</p>
         <div class="control-group">
             <div class="btn-row">
@@ -1696,9 +1696,9 @@
             soundTimer = null;
         }
 
-        // ---- Door lock ----
+        // ---- Drop mechanism ----
 
-        // Render GET/POST /api/lock's {available, locked, by, lock_in_s, pc_allowed, error}. locked is null
+        // Render GET/POST /api/lock's {available, locked, by, lock_in_s, lock_in_by, pc_allowed, error}. locked is null
         // when unknown: not commanded since the edge started, or the servo is at another angle.
         // The servo card follows when the state changed under it (the PC, or a delayed lock).
         let lastLocked = null;

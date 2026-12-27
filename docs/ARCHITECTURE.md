@@ -279,18 +279,17 @@ group). The Config UI's *Sound*
 section carries the switch and a *Play* button per clip, which works with the
 compute down and writes no alarm-log row (the Pi has no store).
 
-**The door lock is built as a manual control**: two positions of a servo, locked (90°) and
-unlocked (160°). `GET /api/lock` → `{available, locked, by, lock_in_s, pc_allowed, error}`; `POST
+**A drop mechanism is built** — not the door: its lock is two positions of a servo, locked (90°)
+and unlocked (160°, which releases it). `GET /api/lock` → `{available, locked, by, lock_in_s, lock_in_by, pc_allowed, error}`; `POST
 /api/lock {locked, delay_s?, by?}` locks or unlocks, and with `delay_s` (locking only, up to 300) the Pi
 counts the delay and then locks. The newest command always wins and cancels a pending one.
 `locked` is the last one commanded, `null` when unknown (nothing commanded since the edge
-started, or the servo was moved to another angle). The Config UI's *Door lock* section has
+started, or the servo was moved to another angle). The Config UI's *Drop mechanism* section has
 *Unlock*, *Lock* and *Lock in 10 s*. A caller is the PC unless it sends `by: "person"`, as the
 page does. The PC is refused (`423`) until *PC may control the lock* is switched on there
 (`POST /api/lock/pc {allowed}`, persisted, default off), and may not lock (`429`) within 5 s of
-the last movement; it may always unlock at once. No decision drives it yet, and the revert to unlocked
-when the PC is lost (see *Latency and offline behavior*) is **not built**: the flap stays as
-it was last set.
+the last movement; it may always unlock at once. The one thing that drives it is the foreign-cat
+alarm, which releases it while it sounds (see *The foreign-cat alarm*).
 
 **The servo itself** can also be turned by hand for hardware bring-up. `GET /api/servo` → `{available, pin, timing, angle, min_angle, max_angle, error}`, where
 `angle` is the last one commanded (`null` before the first: a servo reports nothing back);
@@ -430,8 +429,8 @@ records/collects. **Exception — the sound alarm:** it is gated by its own pers
 Off/On switch (`deterrent_mode`, default **Off**) in *every* stage, not by the stage;
 the switch is the explicit opt-in.
 
-In the current prototype the **only automatic actuation is that sound alarm** — the lock
-exists but only moves when a person or an API call asks, and light and notifications stay unbuilt. The full access-decision
+In the current prototype the **only automatic actuation is that sound alarm**, which also
+releases the drop mechanism while it sounds. The door is untouched, and its lock, light and notifications stay unbuilt. The full access-decision
 policy (how "fail safe" resolves an uncertain identity vs. never shutting out a
 resident, and what to do with multiple cats in frame) is deferred to the phase where
 the lock hardware is added; it is not settled here.
@@ -488,6 +487,13 @@ which while the switch is On ticks at a fixed 1 s:
   whoever it is: including unknown ties the alarm to the threshold, and a resident the
   gallery declines sets it off. The `actions` log is how that shows. The playing clip
   finishes; the compute has no stop call.
+- **Drop.** After the first clip that plays, the compute unlocks the drop mechanism. If it was locked (or a
+  delayed lock was counting), each clip also renews a delayed lock on the Pi, due 10 s after that
+  clip ends, so it locks again after the alarm even if the compute dies. If no such lock was confirmed since the last unlock, the alarm's
+  end asks once more. One found unlocked
+  or in an unknown state is not locked. A person's command mid-alarm wins for the rest of it. The
+  gate is the Pi's *PC may control the lock* switch; a test play never moves it, and the
+  alarm sounds whether or not it answers.
 - **Record.** One `actions` row per episode (see *Data model → Action*). The user feed
   attributes each episode to the ONE visit whose window `[start_ts, end_ts + _VISIT_GAP_MS]`
   holds its deciding frame's `recv_ts` — matched by time, since frame ids are reused after

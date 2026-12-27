@@ -58,7 +58,7 @@ _ENV_BASE_URL = "CAT_PI_URL"
 _DEFAULT_CONNECT_TIMEOUT = 5.0
 _DEFAULT_READ_TIMEOUT = 5.0
 
-# (connect, read) timeouts for the speaker calls (GET /api/sound, POST /api/sound/play).
+# (connect, read) timeouts for the actuator calls (the speaker and the drop mechanism).
 # Far shorter than the defaults above: the alarm step requests clips from the live-naming
 # worker's 1 s tick, and the admin card's readiness poll proxies GET /api/sound — a 5 s +
 # 5 s wait on an unreachable Pi would stall the tick, and the Start page poll behind it.
@@ -318,9 +318,29 @@ class EdgeClient:
         they are returned for the caller to classify. ``body`` is the JSON object, or ``{}``
         when there is none. Only a transport failure raises ``EdgeUnavailable``.
         """
-        url = f"{self._base_url}/api/sound/play"
+        return self._post_for_status("/api/sound/play", {"sound": name})
+
+    def get_lock(self) -> dict:
+        """Fetch ``GET /api/lock`` — the drop mechanism's ``{available, locked, by, lock_in_s, lock_in_by,
+        pc_allowed, error}``, as-is. Raises ``EdgeUnavailable`` as ``get_sound`` does."""
+        return self._get_json_object("/api/lock", _SOUND_TIMEOUT)
+
+    def set_lock(self, locked: bool, delay_s: float = 0) -> "tuple[int, dict]":
+        """``POST /api/lock`` as the PC — now, or a lock after ``delay_s`` counted by the Pi.
+
+        Returns ``(status, body)`` like ``play_sound``: 423 means PC control is switched off
+        on the Pi, 429 a lock too soon after the last movement.
+        """
+        payload: dict = {"locked": locked, "by": "pc"}
+        if delay_s:
+            payload["delay_s"] = delay_s
+        return self._post_for_status("/api/lock", payload)
+
+    def _post_for_status(self, path: str, payload: dict) -> "tuple[int, dict]":
+        """POST JSON with the short actuator timeout; ``(status, JSON object or {})``."""
+        url = f"{self._base_url}{path}"
         try:
-            resp = requests.post(url, json={"sound": name}, timeout=_SOUND_TIMEOUT)
+            resp = requests.post(url, json=payload, timeout=_SOUND_TIMEOUT)
         except _TRANSPORT_ERRORS as exc:
             raise EdgeUnavailable(f"failed to reach {url!r}: {exc}") from exc
         try:

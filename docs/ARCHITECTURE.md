@@ -279,6 +279,14 @@ group). The Config UI's *Sound*
 section carries the switch and a *Play* button per clip, which works with the
 compute down and writes no alarm-log row (the Pi has no store).
 
+**A manual servo** sits beside these for hardware bring-up; nothing in the system decides
+to move it. `GET /api/servo` → `{available, pin, angle, min_angle, max_angle, error}`, where
+`angle` is the last one commanded (`null` before the first: a servo reports nothing back);
+`POST /api/servo {angle}` (0–180) moves it, `503` with the reason when there is no servo.
+The signal is released 0.8 s after each move, so the arm is not held against a load. The pin
+is GPIO 18 unless `CAT_EDGE_SERVO_PIN` names another, and **GPIO 18–21 are refused when a
+WM8960 sound card is present**: they are its I2S bus, and driving them mutes the alarm.
+
 ## The vision pipeline
 
 The path from raw frames to a decision, and where each stage runs. Note how

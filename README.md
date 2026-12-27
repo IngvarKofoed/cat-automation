@@ -61,6 +61,7 @@ line (or the shell for a manual run); each falls back to its default:
 | `CAT_EDGE_WATCHDOG_S` | `20` | Restart if no successful grab for this long (after a first frame). |
 | `CAT_EDGE_BOOT_GRACE_S` | `60` | Restart if the camera never produces a first frame within this long. |
 | `CAT_EDGE_STREAM_STALL_S` | `15` | A `/stream` handler sheds itself after this long with no frame sent. |
+| `CAT_EDGE_SERVO_PIN` | `18` | BCM pin of the servo signal. 18–21 are refused when a WM8960 sound card is present. |
 
 ### Logs & spotting a crash
 

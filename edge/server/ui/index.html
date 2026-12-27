@@ -202,7 +202,8 @@
             box-sizing: border-box;
         }
         /* Focus slider grows to fill the row between the Auto / Autofocus buttons. */
-        #focusSlider {
+        #focusSlider,
+        #servoSlider {
             flex: 1;
             min-width: 140px;
         }
@@ -427,6 +428,23 @@
     </div>
 
     <div class="controls">
+        <h2>Servo</h2>
+        <p id="servoNote" class="gpio-note hidden"></p>
+        <div class="control-group">
+            <label for="servoSlider">Angle: <span id="servoAngle">—</span></label>
+            <div class="btn-row">
+                <input type="range" id="servoSlider" min="0" max="180" step="1" value="90" disabled>
+                <button type="button" class="gpio-btn servo-preset" data-angle="0" disabled>0°</button>
+                <button type="button" class="gpio-btn servo-preset" data-angle="90" disabled>90°</button>
+                <button type="button" class="gpio-btn servo-preset" data-angle="180" disabled>180°</button>
+            </div>
+        </div>
+        <p class="gpio-note">Moves when you let go of the slider. The signal stops shortly after
+            each move, so the arm is not held against a load. The angle is the last one sent;
+            the servo does not report where it is.</p>
+    </div>
+
+    <div class="controls">
         <h2>Night light</h2>
         <p id="nlNote" class="gpio-note hidden"></p>
 
@@ -515,6 +533,10 @@
         const relearnBtn = document.getElementById('relearnBtn');
         const gpioList = document.getElementById('gpioList');
         const gpioNote = document.getElementById('gpioNote');
+        const servoNote = document.getElementById('servoNote');
+        const servoSlider = document.getElementById('servoSlider');
+        const servoAngleEl = document.getElementById('servoAngle');
+        const servoPresets = document.querySelectorAll('.servo-preset');
         const soundEnabledEl = document.getElementById('soundEnabled');
         const soundNote = document.getElementById('soundNote');
         const soundList = document.getElementById('soundList');
@@ -1652,6 +1674,65 @@
             soundTimer = null;
         }
 
+        // ---- Servo ----
+
+        // Render GET/POST /api/servo's {available, pin, angle, min_angle, max_angle, error}.
+        // angle is null until the first move since the edge started: position unknown.
+        function renderServo(data) {
+            servoNote.textContent = data.available
+                ? `Signal on GPIO ${data.pin}.`
+                : `Servo unavailable: ${data.error}`;
+            servoNote.classList.remove('hidden');
+            servoSlider.disabled = !data.available;
+            servoSlider.min = data.min_angle;
+            servoSlider.max = data.max_angle;
+            if (data.angle !== null) servoSlider.value = data.angle;
+            servoAngleEl.textContent = data.angle === null ? 'not moved yet' : `${data.angle}°`;
+            servoPresets.forEach(btn => {
+                btn.disabled = !data.available;
+                btn.classList.toggle('active', data.angle === Number(btn.dataset.angle));
+            });
+        }
+
+        async function loadServo() {
+            try {
+                const res = await fetch('/api/servo');
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                renderServo(await res.json());
+            } catch (err) {
+                servoNote.textContent = `Servo unavailable: ${err.message}`;
+                servoNote.classList.remove('hidden');
+            }
+        }
+
+        async function moveServo(angle) {
+            try {
+                clearError();
+                const res = await fetch('/api/servo', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ angle })
+                });
+                if (!res.ok) {
+                    showError(`Servo error: ${await errorFromResponse(res)}`);
+                    await loadServo();  // back to the last angle actually sent
+                    return;
+                }
+                renderServo(await res.json());
+            } catch (err) {
+                showError(`Servo error: ${err.message}`);
+            }
+        }
+
+        // 'input' only updates the readout; 'change' (on release) is what moves the arm.
+        servoSlider.addEventListener('input', () => {
+            servoAngleEl.textContent = `${servoSlider.value}°`;
+        });
+        servoSlider.addEventListener('change', () => moveServo(Number(servoSlider.value)));
+        servoPresets.forEach(btn => {
+            btn.addEventListener('click', () => moveServo(Number(btn.dataset.angle)));
+        });
+
         // ---- Motion status polling ----
 
         // Poll GET /status a few times a second for the motion indicator,
@@ -1737,6 +1818,7 @@
             // populate/select from (see populateNightLightChannels).
             loadGpio().then(loadNightLight);
             loadSound();
+            loadServo();
             startStatusPolling();
             startSoundPolling();
         });

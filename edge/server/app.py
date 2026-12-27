@@ -27,6 +27,7 @@ import cv2
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 from edge.actuators.gpio import GpioOutputs, GpioUnavailable
+from edge.actuators.servo import Servo, ServoUnavailable
 from edge.actuators.sound import SoundError, SoundPlayer
 from edge.capture.base import CaptureError, CaptureSource
 from edge.capture.factory import create_source
@@ -303,6 +304,7 @@ def create_app(
     start_scheduler: bool = True,
     gpio: "GpioOutputs | None" = None,
     sound: "SoundPlayer | None" = None,
+    servo: "Servo | None" = None,
 ) -> Flask:
     """Build the Flask app.
 
@@ -339,6 +341,9 @@ def create_app(
     there is no ``aplay``). Tests inject one built on a fake runner. Either way the
     persisted ``sound_enabled`` switch is pushed into it here, and an app-owned default
     is closed at exit (stopping a clip mid-play) like ``gpio``.
+
+    ``servo`` is the config UI's manual servo (``edge/actuators/servo.py``), owned and
+    closed by the same rule.
     """
     factory: SourceFactory = source_factory or create_source
 
@@ -503,6 +508,13 @@ def create_app(
     app.sound = sound
     if sound_owned:
         atexit.register(sound.close)
+
+    # The manual servo. Same ownership rule again.
+    servo_owned = servo is None
+    servo = servo if servo is not None else Servo()
+    app.servo = servo
+    if servo_owned:
+        atexit.register(servo.close)
 
     def read_night_light() -> dict:
         # The live night_light config, snapshotted under the lock, handed to the
@@ -1088,6 +1100,26 @@ def create_app(
         except SoundError as e:
             return jsonify(error=str(e)), e.status
         return jsonify(result)
+
+    @app.get("/api/servo")
+    def servo_state():
+        # {available, pin, angle, min_angle, max_angle, error}. `angle` is the last one
+        # commanded since start (the servo reports nothing back), null before the first.
+        return jsonify(servo.status())
+
+    @app.post("/api/servo")
+    def servo_move():
+        # Turn the arm. Body: {"angle": degrees}. Answers once commanded, not once there.
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not _is_number(body.get("angle")):
+            return jsonify(error="body must be an object with a numeric 'angle'"), 400
+        try:
+            servo.move(body["angle"])
+        except ValueError as e:
+            return jsonify(error=str(e)), 400
+        except ServoUnavailable as e:
+            return jsonify(error=str(e)), 503
+        return jsonify(servo.status())
 
     return app
 

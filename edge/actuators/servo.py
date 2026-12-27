@@ -5,9 +5,12 @@ decides nothing. The servo is OPEN LOOP — it reports nothing back — so ``ang
 last COMMANDED angle, and ``None`` until the first command after a start. Starting the
 edge never moves the arm.
 
-The signal is released ``HOLD_S`` after each move. The PWM is software-timed, so holding it
-makes an idle SG90 twitch, and an arm pushing against a stop would draw stall current from
-a Pi whose supply is already marginal. Released, only gear friction holds the arm.
+Pulses are timed by the Pi's PWM hardware when the boot config routes it to the pin
+(``dtoverlay=pwm,pin=12,func=4``), and otherwise by software, whose jitter makes the arm
+twitch while the signal is on.
+
+The signal is released ``HOLD_S`` after each move, so an arm pushing against a stop does not
+go on drawing stall current. Released, only gear friction holds the arm.
 
 The pin is GPIO 18 unless ``CAT_EDGE_SERVO_PIN`` names another. GPIO 18-21 are the I2S bus
 a WM8960 audio HAT plays through (18 is its bit clock); driving any of them mutes the
@@ -20,7 +23,9 @@ from __future__ import annotations
 
 import logging
 import os
+import struct
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -44,12 +49,22 @@ HOLD_S = 0.8
 _I2S_PINS = frozenset({18, 19, 20, 21})
 _ASOUND_CARDS = Path("/proc/asound/cards")
 
+# BCM pin -> (PWM channel, pin function that connects it), from the Pi's pwm overlay.
+_PWM_PINS = {12: (0, 4), 13: (1, 4), 18: (0, 2), 19: (1, 2)}
+_PWM_CLASS = Path("/sys/class/pwm")
+_DEVICE_TREE = Path("/proc/device-tree")
+_PERIOD_NS = 20_000_000  # 50 Hz
+# How long to wait for udev to open a newly exported channel to the ``gpio`` group.
+_UDEV_WAIT_S = 2.0
+
 
 class ServoUnavailable(RuntimeError):
     """Raised by ``move()`` when there is no servo signal to drive."""
 
 
 class ServoBackend(Protocol):
+    timing: str  # "hardware" or "software"
+
     def write(self, angle: "float | None") -> None:
         """Signal ``angle`` in degrees, or stop signalling on ``None``."""
 
@@ -62,13 +77,78 @@ def pulse_us(angle: float) -> int:
     return round(_PULSE_0_US + (_PULSE_180_US - _PULSE_0_US) * angle / 180)
 
 
+def _cells(path: Path) -> "tuple[int, ...]":
+    """A device-tree property as its big-endian 32-bit numbers."""
+    data = path.read_bytes()
+    return struct.unpack(f">{len(data) // 4}I", data)
+
+
+def hardware_pwm_routed(pin: int, device_tree: Path = _DEVICE_TREE) -> bool:
+    """Whether the boot config connected the PWM hardware to ``pin``.
+
+    Checked, rather than only looking for a PWM device: an overlay left on another pin
+    would accept every command and send the pulses there.
+    """
+    if pin not in _PWM_PINS:
+        return False
+    for node in device_tree.glob("soc/gpio@*/pwm_pins"):
+        try:
+            routes = zip(_cells(node / "brcm,pins"), _cells(node / "brcm,function"))
+            if (pin, _PWM_PINS[pin][1]) in routes:
+                return True
+        except (OSError, struct.error):
+            continue
+    return False
+
+
+class SysfsPwmServo:
+    """Real backend on the Pi's PWM hardware, through the kernel's sysfs files."""
+
+    timing = "hardware"
+
+    def __init__(self, pin: int, pwm_class: Path = _PWM_CLASS) -> None:
+        chip = next(iter(sorted(pwm_class.glob("pwmchip*"))), None)
+        if chip is None:
+            raise RuntimeError("the boot config enables hardware PWM, but no PWM device exists")
+        channel = _PWM_PINS[pin][0]
+        self._dir = chip / f"pwm{channel}"
+        # Still exported if the last run was killed; then it is only reset below.
+        if not self._dir.exists():
+            (chip / "export").write_text(str(channel))
+        self._deadline = time.monotonic() + _UDEV_WAIT_S
+        self._set("period", _PERIOD_NS)
+        self._set("enable", 0)
+
+    def _set(self, name: str, value: int) -> None:
+        while True:
+            try:
+                (self._dir / name).write_text(str(value))
+                return
+            except (PermissionError, FileNotFoundError):
+                if time.monotonic() >= self._deadline:
+                    raise
+                time.sleep(0.05)
+
+    def write(self, angle: "float | None") -> None:
+        if angle is None:
+            self._set("enable", 0)
+            return
+        self._set("duty_cycle", pulse_us(angle) * 1000)
+        self._set("enable", 1)
+
+    def close(self) -> None:
+        self._set("enable", 0)
+
+
 class LgpioServo:
-    """Real backend. ``lgpio`` is imported lazily: it is absent off a Pi.
+    """Real backend, software-timed. ``lgpio`` is imported lazily: it is absent off a Pi.
 
     Not gpiozero's servo: its lgpio pin cuts the duty cycle to a whole percent, which at
     50 Hz is steps of 200 us (about 19 degrees), always rounded down. ``lgpio`` raises on
     failure, a pin already in use included.
     """
+
+    timing = "software"
 
     def __init__(self, pin: int) -> None:
         import lgpio
@@ -90,6 +170,15 @@ class LgpioServo:
         self._lgpio.gpiochip_close(self._handle)
 
 
+def default_backend(pin: int) -> ServoBackend:
+    """Hardware PWM where it reaches ``pin``, else software.
+
+    A routed pin whose PWM then fails is an error, not a fallback: claiming the pin for
+    software pulses would disconnect the hardware until the next reboot.
+    """
+    return SysfsPwmServo(pin) if hardware_pwm_routed(pin) else LgpioServo(pin)
+
+
 def _wm8960_present() -> bool:
     try:
         return "wm8960" in _ASOUND_CARDS.read_text().lower()
@@ -102,7 +191,7 @@ class Servo:
 
     def __init__(
         self,
-        backend_factory: "Callable[[int], ServoBackend]" = LgpioServo,
+        backend_factory: "Callable[[int], ServoBackend]" = default_backend,
         audio_hat_present: "Callable[[], bool]" = _wm8960_present,
         hold_s: float = HOLD_S,
     ) -> None:
@@ -140,6 +229,7 @@ class Servo:
             return {
                 "available": self._backend is not None,
                 "pin": self._pin,
+                "timing": self._backend.timing if self._backend else None,
                 "angle": self._angle,
                 "min_angle": MIN_ANGLE,
                 "max_angle": MAX_ANGLE,

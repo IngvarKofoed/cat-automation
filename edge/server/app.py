@@ -1103,7 +1103,7 @@ def create_app(
 
     @app.get("/api/servo")
     def servo_state():
-        # {available, pin, angle, min_angle, max_angle, error}. `angle` is the last one
+        # {available, pin, timing, angle, min_angle, max_angle, error}. `angle` is the last one
         # commanded since start (the servo reports nothing back), null before the first.
         return jsonify(servo.status())
 

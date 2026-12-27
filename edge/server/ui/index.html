@@ -1676,11 +1676,11 @@
 
         // ---- Servo ----
 
-        // Render GET/POST /api/servo's {available, pin, angle, min_angle, max_angle, error}.
+        // Render GET/POST /api/servo's {available, pin, timing, angle, min_angle, max_angle, error}.
         // angle is null until the first move since the edge started: position unknown.
         function renderServo(data) {
             servoNote.textContent = data.available
-                ? `Signal on GPIO ${data.pin}.`
+                ? `Signal on GPIO ${data.pin}, timed by ${data.timing}.`
                 : `Servo unavailable: ${data.error}`;
             servoNote.classList.remove('hidden');
             servoSlider.disabled = !data.available;

@@ -1,18 +1,28 @@
 """Tests for the manual servo driver and its routes. No real GPIO: a fake backend."""
 from __future__ import annotations
 
+import struct
 import sys
 import threading
 import types
 
 import pytest
 
-from edge.actuators.servo import LgpioServo, Servo, ServoUnavailable, pulse_us
+from edge.actuators.servo import (
+    LgpioServo,
+    Servo,
+    ServoUnavailable,
+    SysfsPwmServo,
+    hardware_pwm_routed,
+    pulse_us,
+)
 from edge.capture.fake_source import FakeCaptureSource
 from edge.server.app import create_app
 
 
 class FakeServoBackend:
+    timing = "software"
+
     def __init__(self) -> None:
         self.pin = None
         self.writes: "list[float | None]" = []
@@ -49,7 +59,7 @@ def _servo(backend, hat=False, hold_s=60.0):
 def test_starts_on_gpio18_without_moving(backend):
     s = _servo(backend).status()
     assert backend.pin == 18 and backend.writes == []
-    assert s == {"available": True, "pin": 18, "angle": None,
+    assert s == {"available": True, "pin": 18, "timing": "software", "angle": None,
                  "min_angle": 20, "max_angle": 160, "error": None}
 
 
@@ -124,6 +134,50 @@ def test_lgpio_backend_pulses_stops_and_restarts(monkeypatch):
     b.close()
     assert lg.calls == [("claim", 7, 12, 0), ("servo", 7, 12, 1450), ("servo", 7, 12, 0),
                         ("servo", 7, 12, 2189), ("close", 7)]
+
+
+def _overlay(root, pins, funcs):
+    node = root / "soc" / "gpio@7e200000" / "pwm_pins"
+    node.mkdir(parents=True)
+    (node / "brcm,pins").write_bytes(struct.pack(f">{len(pins)}I", *pins))
+    (node / "brcm,function").write_bytes(struct.pack(f">{len(funcs)}I", *funcs))
+
+
+@pytest.mark.parametrize("pins,funcs,routed", [
+    ([12], [4], True),
+    ([13, 12], [4, 4], True),
+    ([18], [2], False),  # the overlay's default pin, not ours
+    ([12], [2], False),  # func forgotten: the PWM never reaches the pin
+])
+def test_hardware_only_when_routed_to_this_pin(tmp_path, pins, funcs, routed):
+    assert hardware_pwm_routed(12, tmp_path) is False  # no overlay at all
+    _overlay(tmp_path, pins, funcs)
+    assert hardware_pwm_routed(12, tmp_path) is routed
+
+
+@pytest.mark.parametrize("already_exported", [False, True])
+def test_sysfs_pwm_pulses_and_stops(tmp_path, already_exported):
+    chip = tmp_path / "pwmchip0"
+    pwm = chip / "pwm0"
+    chip.mkdir()
+    if already_exported:  # the last run was killed mid-move
+        pwm.mkdir()
+        (pwm / "enable").write_text("1")
+    else:  # the kernel creates the channel a moment after the export
+        threading.Timer(0.1, pwm.mkdir).start()
+    b = SysfsPwmServo(12, tmp_path)
+    assert (chip / "export").exists() is not already_exported
+    read = lambda name: (pwm / name).read_text()
+    assert (read("period"), read("enable")) == ("20000000", "0")
+    b.write(90)
+    assert (read("duty_cycle"), read("enable")) == ("1450000", "1")
+    b.write(None)
+    assert read("enable") == "0"
+
+
+def test_sysfs_pwm_without_a_device_says_so(tmp_path):
+    with pytest.raises(RuntimeError, match="no PWM device"):
+        SysfsPwmServo(12, tmp_path)
 
 
 def _client(tmp_path, monkeypatch, servo):

@@ -29,13 +29,14 @@ log = logging.getLogger(__name__)
 SERVO_PIN_ENV = "CAT_EDGE_SERVO_PIN"
 DEFAULT_PIN = 18
 
-MIN_ANGLE = 0
-MAX_ANGLE = 180
+# Short of 0 and 180: near the ends an SG90 can jam against its stop and stay there.
+MIN_ANGLE = 20
+MAX_ANGLE = 160
 
-# Pulse widths for 0 and 180 degrees. SG90s vary from unit to unit; if the arm buzzes
-# against its stop near an end, narrow these.
-_MIN_PULSE_S = 0.0005
-_MAX_PULSE_S = 0.0024
+# Nominal SG90 pulse widths for 0 and 180 degrees. Units vary; if the arm buzzes against
+# its stop at an end, narrow the range above.
+_PULSE_0_US = 500
+_PULSE_180_US = 2400
 
 # How long a move keeps the signal on. An SG90 needs about 0.3-0.5 s for a full sweep.
 HOLD_S = 0.8
@@ -56,26 +57,37 @@ class ServoBackend(Protocol):
         """Release the pin."""
 
 
-class GpioZeroServo:
-    """Real backend. ``gpiozero`` is imported lazily: it is absent off a Pi."""
+def pulse_us(angle: float) -> int:
+    """The pulse width, in whole microseconds, that signals ``angle``."""
+    return round(_PULSE_0_US + (_PULSE_180_US - _PULSE_0_US) * angle / 180)
+
+
+class LgpioServo:
+    """Real backend. ``lgpio`` is imported lazily: it is absent off a Pi.
+
+    Not gpiozero's servo: its lgpio pin cuts the duty cycle to a whole percent, which at
+    50 Hz is steps of 200 us (about 19 degrees), always rounded down. ``lgpio`` raises on
+    failure, a pin already in use included.
+    """
 
     def __init__(self, pin: int) -> None:
-        from gpiozero import AngularServo
+        import lgpio
 
-        self._servo = AngularServo(
-            pin,
-            initial_angle=None,  # no signal, so no movement, at startup
-            min_angle=MIN_ANGLE,
-            max_angle=MAX_ANGLE,
-            min_pulse_width=_MIN_PULSE_S,
-            max_pulse_width=_MAX_PULSE_S,
-        )
+        self._lgpio = lgpio
+        self._pin = pin
+        self._handle = lgpio.gpiochip_open(0)
+        try:
+            lgpio.gpio_claim_output(self._handle, pin, 0)
+        except Exception:
+            lgpio.gpiochip_close(self._handle)
+            raise
 
     def write(self, angle: "float | None") -> None:
-        self._servo.angle = angle
+        width = 0 if angle is None else pulse_us(angle)  # 0 stops the pulses
+        self._lgpio.tx_servo(self._handle, self._pin, width)
 
     def close(self) -> None:
-        self._servo.close()
+        self._lgpio.gpiochip_close(self._handle)
 
 
 def _wm8960_present() -> bool:
@@ -90,7 +102,7 @@ class Servo:
 
     def __init__(
         self,
-        backend_factory: "Callable[[int], ServoBackend]" = GpioZeroServo,
+        backend_factory: "Callable[[int], ServoBackend]" = LgpioServo,
         audio_hat_present: "Callable[[], bool]" = _wm8960_present,
         hold_s: float = HOLD_S,
     ) -> None:

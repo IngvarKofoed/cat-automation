@@ -439,9 +439,8 @@
                 <button type="button" class="gpio-btn servo-preset" data-angle="160" disabled>160°</button>
             </div>
         </div>
-        <p class="gpio-note">Moves when you let go of the slider. The signal stops shortly after
-            each move, so the arm is not held against a load. The angle is the last one sent;
-            the servo does not report where it is.</p>
+        <p class="gpio-note">Moves when you let go of the slider. <span id="servoHoldNote"></span>
+            The angle is the last one sent; the servo does not report where it is.</p>
     </div>
 
     <div class="controls">
@@ -535,6 +534,7 @@
         const gpioNote = document.getElementById('gpioNote');
         const servoNote = document.getElementById('servoNote');
         const servoSlider = document.getElementById('servoSlider');
+        const servoHoldNote = document.getElementById('servoHoldNote');
         const servoAngleEl = document.getElementById('servoAngle');
         const servoPresets = document.querySelectorAll('.servo-preset');
         const soundEnabledEl = document.getElementById('soundEnabled');
@@ -1683,6 +1683,9 @@
                 ? `Signal on GPIO ${data.pin}, timed by ${data.timing}.`
                 : `Servo unavailable: ${data.error}`;
             servoNote.classList.remove('hidden');
+            servoHoldNote.textContent = !data.available ? '' : data.timing === 'hardware'
+                ? 'The servo then holds its angle, so do not leave the arm blocked: it can overheat.'
+                : 'The signal stops shortly after each move, so the arm is not held against a load.';
             servoSlider.disabled = !data.available;
             servoSlider.min = data.min_angle;
             servoSlider.max = data.max_angle;

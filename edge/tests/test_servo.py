@@ -71,6 +71,15 @@ def test_move_then_signal_released_but_angle_kept(backend):
     assert servo.status()["angle"] == 45
 
 
+def test_hardware_pulses_stay_on_after_a_move(backend):
+    # Switching them off can cut a pulse short, which makes the arm step back.
+    backend.timing = "hardware"
+    servo = _servo(backend, hold_s=0.01)
+    servo.move(160)
+    assert not backend.released.wait(0.2)
+    assert backend.writes == [160]
+
+
 def test_superseded_release_does_not_cut_newer_move(backend):
     servo = _servo(backend)
     servo.move(30)

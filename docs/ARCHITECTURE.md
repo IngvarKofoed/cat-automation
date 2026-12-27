@@ -283,7 +283,8 @@ compute down and writes no alarm-log row (the Pi has no store).
 to move it. `GET /api/servo` → `{available, pin, timing, angle, min_angle, max_angle, error}`, where
 `angle` is the last one commanded (`null` before the first: a servo reports nothing back);
 `POST /api/servo {angle}` (20–160) moves it, `503` with the reason when there is no servo.
-The signal is released 0.8 s after each move, so the arm is not held against a load. The pin
+With `hardware` timing (below) the signal stays on, so the arm holds its angle; with `software`
+it is released 0.8 s after each move. The pin
 is GPIO 18 unless `CAT_EDGE_SERVO_PIN` names another, and **GPIO 18–21 are refused when a
 WM8960 sound card is present**: they are its I2S bus, and driving them mutes the alarm.
 `timing` is `hardware` when the boot config gives the pin the Pi's PWM hardware

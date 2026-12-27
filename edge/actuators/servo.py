@@ -9,8 +9,10 @@ Pulses are timed by the Pi's PWM hardware when the boot config routes it to the 
 (``dtoverlay=pwm,pin=12,func=4``), and otherwise by software, whose jitter makes the arm
 twitch while the signal is on.
 
-The signal is released ``HOLD_S`` after each move, so an arm pushing against a stop does not
-go on drawing stall current. Released, only gear friction holds the arm.
+Hardware pulses stay on after a move, so the servo holds its angle. Switching them off can cut
+a pulse short, which the servo reads as a smaller angle and steps back. The cost: a blocked
+arm keeps pushing, and can overheat the servo. Software pulses are released ``HOLD_S`` after
+each move instead, because their jitter would twitch the arm for as long as they ran.
 
 The pin is GPIO 18 unless ``CAT_EDGE_SERVO_PIN`` names another. GPIO 18-21 are the I2S bus
 a WM8960 audio HAT plays through (18 is its bit clock); driving any of them mutes the
@@ -43,7 +45,7 @@ MAX_ANGLE = 160
 _PULSE_0_US = 500
 _PULSE_180_US = 2400
 
-# How long a move keeps the signal on. An SG90 needs about 0.3-0.5 s for a full sweep.
+# How long a move keeps software pulses on. An SG90 needs about 0.3-0.5 s for a full sweep.
 HOLD_S = 0.8
 
 _I2S_PINS = frozenset({18, 19, 20, 21})
@@ -237,7 +239,7 @@ class Servo:
             }
 
     def move(self, angle: float) -> None:
-        """Turn to ``angle`` degrees, then release the signal after the hold time.
+        """Turn to ``angle`` degrees; software pulses are released after the hold time.
 
         Raises ``ValueError`` outside the range and ``ServoUnavailable`` with no backend.
         """
@@ -248,6 +250,8 @@ class Servo:
                 raise ServoUnavailable(self._error or "no servo on this host")
             self._backend.write(angle)
             self._angle = angle
+            if self._backend.timing == "hardware":
+                return
             if self._timer is not None:
                 self._timer.cancel()
             timer = threading.Timer(self._hold_s, lambda: self._release(timer))

@@ -1108,6 +1108,7 @@
         <div class="wrow"><span class="wk">Gallery</span><span id="alarmGallery" class="note">…</span></div>
         <div class="wrow"><span class="wk">Now</span><span id="alarmNow" class="note">…</span></div>
         <div class="row" style="margin-top:10px">
+          <button id="alarmTestAll">Test alarm</button>
           <button data-sound="alarm1">Play alarm1</button>
           <button data-sound="alarm2">Play alarm2</button>
           <button data-sound="alarm3" title="Dog: stray dog">Play alarm3</button>
@@ -1116,9 +1117,10 @@
           <button data-sound="alarm6" title="Dog: barking in the distance">Play alarm6</button>
           <span id="alarmTestNote" class="note grow"></span>
         </div>
-        <p class="hint">A test plays in either mode — it is deliberate — through the whole
-          compute → Pi path, and logs a <b>test</b> row below. It never releases the drop mechanism. The Pi still refuses it while
-          a clip is playing or while sound is disabled there.</p>
+        <p class="hint"><b>Test alarm</b> does what an alarm does, for one short clip: it plays, and it
+          <b>releases the drop mechanism</b>, which locks again 10 s after the clip if it was locked.
+          The Play buttons only play. Both work in either mode and log a <b>test</b> row below.
+          The Pi still refuses while a clip is playing or while sound is disabled there.</p>
         <div id="alarmLog" class="qwrap"></div>
         <p class="hint">The last 20 alarms and tests. This is where to check whether it ever
           sounded at one of our cats: each row keeps the verdict that started it and the frame
@@ -1231,14 +1233,28 @@
         n.className = 'note bad'; n.textContent = 'Failed: ' + failed.message;
       }
     });
-    const alarmTestBtns = [...$('#alarmCard', view).querySelectorAll('button[data-sound]')];
+    const alarmTestBtns = [...$('#alarmCard', view).querySelectorAll('button[data-sound], #alarmTestAll')];
+    // What the test did to the drop mechanism: the words, and whether they are a warning.
+    function dropResult(d) {
+      if (!d.released) {
+        return d.error ? ['Could not confirm that the drop mechanism released: ' + d.error, true]
+          : ['The drop mechanism was already unlocked, so there was nothing to release.', true];
+      }
+      if (d.error) return ['Drop mechanism released, but it may not lock again: ' + d.error, true];
+      return d.relocks ? ['Drop mechanism released; it locks again 10 s after the clip.', false]
+        : ['Drop mechanism released. Its state was not known, so it will not lock again by itself.', true];
+    }
     alarmTestBtns.forEach(b => b.addEventListener('click', async () => {
-      const note = $('#alarmTestNote', view), sound = b.dataset.sound;
+      const note = $('#alarmTestNote', view), all = b.id === 'alarmTestAll', sound = b.dataset.sound || 'a test alarm';
       alarmTesting = true; alarmTestBtns.forEach(x => x.disabled = true);
       note.className = 'note'; note.textContent = `Asking the Pi to play ${sound}…`;
       try {
-        const r = await api('POST', '/api/deterrent/test', { sound });
-        if (r.outcome === 'played') { note.className = 'note'; note.textContent = `Played ${sound} on the Pi (${r.duration_s.toFixed(1)} s).`; }
+        const r = all ? await api('POST', '/api/deterrent/test-alarm') : await api('POST', '/api/deterrent/test', { sound });
+        if (r.outcome === 'played') {
+          const [drop, warn] = r.drop ? dropResult(r.drop) : ['', false];
+          note.className = warn ? 'note warn' : 'note';
+          note.textContent = `Played ${r.sound || sound} on the Pi (${r.duration_s.toFixed(1)} s). ${drop}`;
+        }
         else if (r.outcome === 'busy') { note.className = 'note warn'; note.textContent = 'Not played — the Pi is still playing a clip.'; }
         else if (r.outcome === 'disabled') { note.className = 'note bad'; note.textContent = 'Not played — sound is disabled on the Pi.'; }
         else { note.className = 'note bad'; note.textContent = 'Not played — ' + (r.error || 'failed'); }

@@ -294,3 +294,50 @@ def test_contract_with_the_real_edge(tmp_path, monkeypatch, drop):
 def test_admin_read_survives_a_pi_without_the_lock(tmp_path):
     pi = _app(_store(tmp_path), FakeEdge()).get("/api/deterrent").json()["pi"]
     assert pi["reachable"] is True and pi["lock"]["available"] is False
+
+
+# --- the Test alarm button ------------------------------------------------------------
+
+
+def _button(tmp_path, drop, **edge):
+    pi = FakeEdge(play=edge.get("play", (200, {"sound": "alarm6", "duration_s": 1.0})))
+    pi.get_lock, pi.set_lock = drop.get_lock, drop.set_lock
+    store = _store(tmp_path)
+    return store, pi, _app(store, pi).post("/api/deterrent/test-alarm")
+
+
+def test_test_alarm_plays_releases_and_locks_again(tmp_path, drop):
+    drop.pi_lock.lock()
+    store, pi, resp = _button(tmp_path, drop)
+    r = resp.json()
+    assert r["outcome"] == "played" and [r["sound"]] == pi.played
+    assert r["sound"] in deterrent.OPENING_CLIPS
+    assert r["drop"] == {"released": True, "relocks": True, "error": None}
+    assert drop.sent == [(False, 0), (True, 1.0 + RELOCK_S)]
+    [row] = store.list_actions()
+    assert row["mode"] == "test" and row["sound"] == r["sound"]
+
+
+def test_test_alarm_says_when_nothing_was_released(tmp_path, drop):
+    drop.pi_lock.unlock()
+    assert _button(tmp_path / "a", drop)[2].json()["drop"] == {
+        "released": False, "relocks": False, "error": None}
+    drop.pi_lock.lock()
+    drop.pi_lock.allow_pc(False)
+    d = _button(tmp_path / "b", drop)[2].json()["drop"]
+    assert d["released"] is False and "switched off" in d["error"]
+
+
+def test_test_alarm_that_did_not_sound_releases_nothing(tmp_path, drop):
+    drop.pi_lock.lock()
+    r = _button(tmp_path, drop, play=(423, {"error": "disabled"}))[2].json()
+    assert r["outcome"] == "disabled" and r["drop"] is None and drop.sent == []
+
+
+def test_test_alarm_refused_while_a_real_one_sounds(tmp_path, drop, monkeypatch):
+    from compute.learning.live_identify import LiveIdentifyManager
+
+    monkeypatch.setattr(LiveIdentifyManager, "alarm_status", lambda self: {"sounding": True})
+    drop.pi_lock.lock()
+    _store_, pi, resp = _button(tmp_path, drop)
+    assert resp.status_code == 409 and pi.played == [] and drop.sent == []

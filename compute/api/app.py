@@ -2284,6 +2284,15 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"sound must be one of {list(deterrent.CLIPS)}")
         return deterrent.play_test_clip(store, client, req.sound, int(time.time() * 1000))
 
+    @app.post("/api/deterrent/test-alarm")
+    def api_deterrent_test_alarm():
+        # One clip AND the drop mechanism, as a real alarm would, in either mode. Refused
+        # while a real alarm sounds: the two would both be commanding the mechanism.
+        alarm_status = getattr(live_identify_manager, "alarm_status", None)
+        if callable(alarm_status) and alarm_status()["sounding"]:
+            raise HTTPException(status_code=409, detail="a real alarm is sounding")
+        return deterrent.play_test_alarm(store, client, int(time.time() * 1000))
+
     @app.get("/api/deterrent/log")
     def api_deterrent_log(limit: int = Query(20, ge=1, le=100)):
         # The newest alarm rows, each with its deciding frame resolved on the

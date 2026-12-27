@@ -447,6 +447,27 @@ def play_test_clip(store, sound, name: str, now_ms: int) -> dict:
     return {"id": action_id, "outcome": outcome.status, "duration_s": outcome.duration_s, "error": error}
 
 
+def play_test_alarm(store, sound, now_ms: int) -> dict:
+    """What an alarm does, on demand and for one clip: play an opening clip, and if it played
+    release the drop mechanism, to be locked again after it as an alarm would.
+
+    Returns ``play_test_clip``'s result plus the ``sound`` picked and ``drop``
+    (``AlarmDrop.outcome``), which is None when no clip played: a silent alarm releases nothing.
+    """
+    name = random.choice(OPENING_CLIPS)
+    result = play_test_clip(store, sound, name, now_ms)
+    drop = None
+    if result["outcome"] == "played":
+        alarm_drop = AlarmDrop(sound)
+        alarm_drop.clip_played(result["duration_s"])
+        first_error = alarm_drop.outcome()["error"]
+        alarm_drop.finish()  # clears the error when it finds nothing left to lock
+        drop = alarm_drop.outcome()
+        if not drop["released"]:
+            drop["error"] = first_error
+    return {**result, "sound": name, "drop": drop}
+
+
 class Alarm:
     """One alarm's episode state and rules, driven once per tick by the live-naming worker.
 
@@ -707,7 +728,7 @@ class Alarm:
         if update:
             self._store.update_action(action_id, update)
         if outcome.status == "played":
-            # After the clip, so the noise never waits on the drop. A test play does not come
+            # After the clip, so the noise never waits on the drop. A single-clip test does not come
             # through here, so trying a sound never releases it.
             self._drop.clip_played(outcome.duration_s)
 

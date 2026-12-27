@@ -36,6 +36,7 @@ class AlarmDrop:
         # before the send: an unlock whose answer was lost still happened.
         self._owed = False
         self._done = False
+        self._released = False  # an unlock was confirmed
         self._error: "str | None" = None
 
     def clip_played(self, duration_s: float) -> None:
@@ -48,6 +49,15 @@ class AlarmDrop:
         """Called when the alarm ends: ask once more for a lock no clip got confirmed. Never raises."""
         if self._owed and not self._done:
             self._guarded(self._settle)
+
+    def outcome(self) -> dict:
+        """What came of it, for the test button: ``{released, relocks, error}``. Neither released
+        nor an error means it was found unlocked, so there was nothing to release."""
+        return {
+            "released": self._released,
+            "relocks": bool(self._relock) and not self._owed,
+            "error": self._error,
+        }
 
     def _guarded(self, step) -> None:
         try:
@@ -71,6 +81,7 @@ class AlarmDrop:
             if relock or locked is not False:
                 self._owed = self._owed or relock
                 self._send(False)
+                self._released = True
                 logger.info("drop mechanism UNLOCKED for the alarm%s", "; it will lock again" if relock else "")
             self._relock = relock
         elif self._by_person(state):

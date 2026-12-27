@@ -492,7 +492,8 @@ which while the switch is On ticks at a fixed 1 s:
   clip ends, so it locks again after the alarm even if the compute dies. If no such lock was confirmed since the last unlock, the alarm's
   end asks once more. One found unlocked
   or in an unknown state is not locked. A person's command mid-alarm wins for the rest of it. The
-  gate is the Pi's *PC may control the lock* switch; a test play never moves it, and the
+  gate is the Pi's *PC may control the lock* switch; the admin's *Test alarm*
+  releases it too, for one clip, while its single-clip *Play* buttons never move it. The
   alarm sounds whether or not it answers.
 - **Record.** One `actions` row per episode (see *Data model → Action*). The user feed
   attributes each episode to the ONE visit whose window `[start_ts, end_ts + _VISIT_GAP_MS]`

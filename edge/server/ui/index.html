@@ -428,6 +428,23 @@
     </div>
 
     <div class="controls">
+        <h2>Door lock</h2>
+        <p id="lockStatus" class="gpio-note" role="status">—</p>
+        <div class="control-group">
+            <div class="btn-row">
+                <button type="button" id="unlockBtn" class="gpio-btn" disabled>Unlock</button>
+                <button type="button" id="lockBtn" class="gpio-btn" disabled>Lock</button>
+                <button type="button" id="lockDelayBtn" class="gpio-btn" disabled>Lock in 10 s</button>
+            </div>
+        </div>
+        <div class="control-group">
+            <label><input type="checkbox" id="lockPcAllowed" disabled> PC may control the lock</label>
+        </div>
+        <p class="gpio-note">The newest command wins and cancels a delayed lock. Turn the switch off
+            to keep the lock as you set it.</p>
+    </div>
+
+    <div class="controls">
         <h2>Servo</h2>
         <p id="servoNote" class="gpio-note hidden"></p>
         <div class="control-group">
@@ -532,6 +549,11 @@
         const relearnBtn = document.getElementById('relearnBtn');
         const gpioList = document.getElementById('gpioList');
         const gpioNote = document.getElementById('gpioNote');
+        const lockStatusEl = document.getElementById('lockStatus');
+        const unlockBtn = document.getElementById('unlockBtn');
+        const lockBtn = document.getElementById('lockBtn');
+        const lockDelayBtn = document.getElementById('lockDelayBtn');
+        const lockPcAllowed = document.getElementById('lockPcAllowed');
         const servoNote = document.getElementById('servoNote');
         const servoSlider = document.getElementById('servoSlider');
         const servoHoldNote = document.getElementById('servoHoldNote');
@@ -1674,6 +1696,96 @@
             soundTimer = null;
         }
 
+        // ---- Door lock ----
+
+        // Render GET/POST /api/lock's {available, locked, by, lock_in_s, pc_allowed, error}. locked is null
+        // when unknown: not commanded since the edge started, or the servo is at another angle.
+        // The servo card follows when the state changed under it (the PC, or a delayed lock).
+        let lastLocked = null;
+        function renderLock(data) {
+            [unlockBtn, lockBtn, lockDelayBtn].forEach(btn => { btn.disabled = !data.available; });
+            const waiting = data.lock_in_s !== null;
+            unlockBtn.classList.toggle('active', data.locked === false);
+            lockBtn.classList.toggle('active', data.locked === true);
+            lockDelayBtn.classList.toggle('active', waiting);
+            const state = data.locked === null ? 'Not known. Press Lock or Unlock.'
+                : (data.locked ? 'Locked' : 'Unlocked') + (data.by === 'pc' ? ' by the PC.' : '.');
+            lockPcAllowed.checked = data.pc_allowed;
+            lockPcAllowed.disabled = false;
+            lockStatusEl.textContent = !data.available ? 'Unavailable: see Servo below.'
+                : waiting ? `${state} Locking in ${Math.ceil(data.lock_in_s)} s…`
+                : data.error ? `${state} Error: ${data.error}` : state;
+            if (data.locked !== lastLocked) {
+                lastLocked = data.locked;
+                loadServo();
+            }
+        }
+
+        // Counts requests, so a poll answered after a newer request cannot repaint the old state.
+        let lockSeq = 0;
+        // Give up on a Pi that stops answering, so the card says so instead of showing an old state.
+        const LOCK_TIMEOUT_MS = 5000;
+        let lockLoading = 0;  // reads in flight: a poll waits, else on a slow link each outdates the last
+        async function loadLock() {
+            const seq = ++lockSeq;
+            lockLoading++;
+            try {
+                const res = await fetch('/api/lock', { signal: AbortSignal.timeout(LOCK_TIMEOUT_MS) });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                if (seq === lockSeq) renderLock(data);
+            } catch (err) {
+                if (seq === lockSeq) lockStatusEl.textContent = `Unavailable: ${err.message}`;
+            } finally {
+                lockLoading--;
+            }
+        }
+
+        let lockBusy = false;  // a command in flight: polls wait, a newer command does not
+        async function setLock(body, url = '/api/lock') {
+            const seq = ++lockSeq;
+            lockBusy = true;
+            try {
+                clearError();
+                const res = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                    signal: AbortSignal.timeout(LOCK_TIMEOUT_MS)
+                });
+                if (!res.ok) {
+                    showError(`Lock error: ${await errorFromResponse(res)}`);
+                    if (seq === lockSeq) await loadLock();  // re-sync to the real state
+                } else {
+                    const data = await res.json();
+                    if (seq === lockSeq) renderLock(data);
+                }
+            } catch (err) {
+                showError(`Lock error: ${err.message}`);
+            } finally {
+                lockBusy = false;
+            }
+        }
+
+        unlockBtn.addEventListener('click', () => setLock({ locked: false, by: 'person' }));
+        lockBtn.addEventListener('click', () => setLock({ locked: true, by: 'person' }));
+        lockDelayBtn.addEventListener('click', () => setLock({ locked: true, delay_s: 10, by: 'person' }));
+        lockPcAllowed.addEventListener('change', () =>
+            setLock({ allowed: lockPcAllowed.checked }, '/api/lock/pc'));
+
+        // Poll while the page is visible: the PC can change the lock, and a delay counts down.
+        const LOCK_POLL_MS = 1000;
+        let lockTimer = null;
+        function startLockPolling() {
+            if (lockTimer) return;
+            loadLock();
+            lockTimer = setInterval(() => { if (!lockBusy && !lockLoading) loadLock(); }, LOCK_POLL_MS);
+        }
+        function stopLockPolling() {
+            clearInterval(lockTimer);
+            lockTimer = null;
+        }
+
         // ---- Servo ----
 
         // Render GET/POST /api/servo's {available, pin, timing, angle, min_angle, max_angle, error}.
@@ -1722,6 +1834,7 @@
                     return;
                 }
                 renderServo(await res.json());
+                await loadLock();
             } catch (err) {
                 showError(`Servo error: ${err.message}`);
             }
@@ -1802,8 +1915,8 @@
         }
 
         document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') { startStatusPolling(); startSoundPolling(); }
-            else { stopStatusPolling(); stopSoundPolling(); }
+            if (document.visibilityState === 'visible') { startStatusPolling(); startSoundPolling(); startLockPolling(); }
+            else { stopStatusPolling(); stopSoundPolling(); stopLockPolling(); }
         });
 
         // Event listeners
@@ -1824,6 +1937,7 @@
             loadServo();
             startStatusPolling();
             startSoundPolling();
+            startLockPolling();
         });
     </script>
 </body>

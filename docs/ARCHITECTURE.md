@@ -279,8 +279,20 @@ group). The Config UI's *Sound*
 section carries the switch and a *Play* button per clip, which works with the
 compute down and writes no alarm-log row (the Pi has no store).
 
-**A manual servo** sits beside these for hardware bring-up; nothing in the system decides
-to move it. `GET /api/servo` → `{available, pin, timing, angle, min_angle, max_angle, error}`, where
+**The door lock is built as a manual control**: two positions of a servo, locked (90°) and
+unlocked (160°). `GET /api/lock` → `{available, locked, by, lock_in_s, pc_allowed, error}`; `POST
+/api/lock {locked, delay_s?, by?}` locks or unlocks, and with `delay_s` (locking only, up to 300) the Pi
+counts the delay and then locks. The newest command always wins and cancels a pending one.
+`locked` is the last one commanded, `null` when unknown (nothing commanded since the edge
+started, or the servo was moved to another angle). The Config UI's *Door lock* section has
+*Unlock*, *Lock* and *Lock in 10 s*. A caller is the PC unless it sends `by: "person"`, as the
+page does. The PC is refused (`423`) until *PC may control the lock* is switched on there
+(`POST /api/lock/pc {allowed}`, persisted, default off), and may not lock (`429`) within 5 s of
+the last movement; it may always unlock at once. No decision drives it yet, and the revert to unlocked
+when the PC is lost (see *Latency and offline behavior*) is **not built**: the flap stays as
+it was last set.
+
+**The servo itself** can also be turned by hand for hardware bring-up. `GET /api/servo` → `{available, pin, timing, angle, min_angle, max_angle, error}`, where
 `angle` is the last one commanded (`null` before the first: a servo reports nothing back);
 `POST /api/servo {angle}` (20–160) moves it, `503` with the reason when there is no servo.
 With `hardware` timing (below) the signal stays on, so the arm holds its angle; with `software`
@@ -418,8 +430,8 @@ records/collects. **Exception — the sound alarm:** it is gated by its own pers
 Off/On switch (`deterrent_mode`, default **Off**) in *every* stage, not by the stage;
 the switch is the explicit opt-in.
 
-In the current prototype the **only actuation is that sound alarm** — the door is
-untouched, and lock, light and notifications stay unbuilt. The full access-decision
+In the current prototype the **only automatic actuation is that sound alarm** — the lock
+exists but only moves when a person or an API call asks, and light and notifications stay unbuilt. The full access-decision
 policy (how "fail safe" resolves an uncertain identity vs. never shutting out a
 resident, and what to do with multiple cats in frame) is deferred to the phase where
 the lock hardware is added; it is not settled here.

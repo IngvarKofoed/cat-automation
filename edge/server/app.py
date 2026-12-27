@@ -26,6 +26,7 @@ from typing import Callable
 import cv2
 from flask import Flask, Response, jsonify, request, send_from_directory
 
+from edge.actuators.door_lock import PC, PERSON, DoorLock, LockRefused
 from edge.actuators.gpio import GpioOutputs, GpioUnavailable
 from edge.actuators.servo import Servo, ServoUnavailable
 from edge.actuators.sound import SoundError, SoundPlayer
@@ -413,6 +414,8 @@ def create_app(
         if isinstance(settings["sound_enabled"], bool)
         else DEFAULTS["sound_enabled"]
     )
+    # Only a real `true` lets the PC move the lock; anything else reads as off.
+    state["lock_pc_allowed"] = settings["lock_pc_allowed"] is True
     # Push the persisted focus onto the source. A no-op on non-focus backends;
     # on the CSI backend it's applied when the camera opens (see set_focus).
     state["source"].set_focus(focus)
@@ -452,6 +455,7 @@ def create_app(
         # Same carry for the speaker switch: edited only via POST /api/sound, preserved
         # through every wholesale rewrite.
         cfg["sound_enabled"] = state["sound_enabled"]
+        cfg["lock_pc_allowed"] = state["lock_pc_allowed"]  # likewise, POST /api/lock/pc
         return cfg
 
     def read_config() -> GrabConfig:
@@ -515,6 +519,13 @@ def create_app(
     app.servo = servo
     if servo_owned:
         atexit.register(servo.close)
+
+    # The flap lock is two positions of that servo, plus a delayed lock. Every servo move
+    # goes through it, so the newest command always cancels a pending one.
+    door_lock = DoorLock(servo)
+    door_lock.allow_pc(state["lock_pc_allowed"])
+    app.door_lock = door_lock
+    atexit.register(door_lock.close)
 
     def read_night_light() -> dict:
         # The live night_light config, snapshotted under the lock, handed to the
@@ -894,6 +905,8 @@ def create_app(
             "night_light": dict(state["night_light"]),
             # Carried likewise (edited only via POST /api/sound).
             "sound_enabled": state["sound_enabled"],
+            # And this one, via POST /api/lock/pc.
+            "lock_pc_allowed": state["lock_pc_allowed"],
         }
         for key in _MOTION_VALIDATORS:
             next_config[key] = body[key] if key in body else state[key]
@@ -1114,12 +1127,78 @@ def create_app(
         if not isinstance(body, dict) or not _is_number(body.get("angle")):
             return jsonify(error="body must be an object with a numeric 'angle'"), 400
         try:
-            servo.move(body["angle"])
+            door_lock.move(body["angle"])
         except ValueError as e:
             return jsonify(error=str(e)), 400
         except ServoUnavailable as e:
             return jsonify(error=str(e)), 503
         return jsonify(servo.status())
+
+    @app.get("/api/lock")
+    def lock_state():
+        # {available, locked, by, lock_in_s, pc_allowed, error}. `locked` is null when unknown.
+        return jsonify(door_lock.status())
+
+    @app.post("/api/lock")
+    def lock_set():
+        # Lock or unlock the flap. Body: {"locked": bool, "delay_s": seconds, "by": who}.
+        # The delay is optional and only for locking; the Pi counts it, and any newer command
+        # cancels it. A caller that does not say it is a "person" counts as the PC, so the
+        # PC's rules can't be skipped by forgetting the field: 423 while the PC is switched
+        # off here, 429 for a lock too soon after the last movement.
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not isinstance(body.get("locked"), bool):
+            return jsonify(error="body must be an object with a boolean 'locked'"), 400
+        delay_s = body.get("delay_s", 0)
+        if not _is_number(delay_s):
+            return jsonify(error="'delay_s' must be a number"), 400
+        if delay_s and not body["locked"]:
+            return jsonify(error="'delay_s' is only for locking"), 400
+        by = body.get("by", PC)
+        if by not in (PC, PERSON):
+            return jsonify(error="'by' must be 'pc' or 'person'"), 400
+        try:
+            if body["locked"]:
+                door_lock.lock(delay_s, by)
+            else:
+                door_lock.unlock(by)
+        except LockRefused as e:
+            return jsonify(error=str(e)), e.status
+        except ValueError as e:
+            return jsonify(error=str(e)), 400
+        except ServoUnavailable as e:
+            return jsonify(error=str(e)), 503
+        return jsonify(door_lock.status())
+
+    # One switch change at a time: two at once (a double click) could garble the settings
+    # file, or leave it disagreeing with the live switch.
+    lock_pc_change = threading.Lock()
+
+    @app.post("/api/lock/pc")
+    def lock_pc_set():
+        # Whether the PC may move the lock. Body: {"allowed": bool}. "On" is persisted
+        # before it takes effect, as POST /api/sound does. "Off" takes effect first: a full
+        # SD card must not keep the PC in charge.
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not isinstance(body.get("allowed"), bool):
+            return jsonify(error="body must be an object with a boolean 'allowed'"), 400
+        allowed = body["allowed"]
+        with lock_pc_change:
+            if not allowed:
+                with lock:
+                    state["lock_pc_allowed"] = False
+                door_lock.allow_pc(False)
+            with lock:
+                next_config = _config_snapshot_locked()
+                next_config["lock_pc_allowed"] = allowed
+            try:
+                save_settings(next_config)
+            except OSError as e:
+                return jsonify(error=f"failed to persist the lock setting: {e}"), 500
+            with lock:
+                state["lock_pc_allowed"] = allowed
+            door_lock.allow_pc(allowed)
+        return jsonify(door_lock.status())
 
     return app
 

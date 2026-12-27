@@ -611,6 +611,7 @@ def test_save_settings_then_load_settings_roundtrips(config_path):
         },
         # Non-default (the default is enabled) for the same reason.
         "sound_enabled": False,
+        "lock_pc_allowed": True,
     }
     settings.save_settings(full)
     assert settings.load_settings() == full

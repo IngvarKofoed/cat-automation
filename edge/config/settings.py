@@ -61,6 +61,10 @@ DEFAULTS = {
     # the Pi whatever the compute is doing. Edited via POST /api/sound and carried through
     # the whole-config assembly so a camera POST never wipes it.
     "sound_enabled": True,
+    # Whether the PC may move the flap lock (see edge/actuators/door_lock.py). Off until
+    # someone turns it on at the Pi; off again takes the lock away from the PC at once.
+    # Edited via POST /api/lock/pc and carried through the whole-config assembly.
+    "lock_pc_allowed": False,
 }
 
 

@@ -33,16 +33,20 @@ import io
 import os
 import random
 import time
-from typing import Iterator
+import threading
+from typing import Iterator, NamedTuple
+from urllib.parse import urlencode
 
 import requests
 import urllib3
 
 from shared.wire import (
     BOUNDARY,
+    AudioPartMeta,
     StatusSnapshot,
     StreamFrameMeta,
     WireParseError,
+    parse_audio_part_headers,
     parse_part_headers,
     parse_status,
 )
@@ -135,6 +139,29 @@ class StreamFrame:
         return self._image
 
 
+class AudioPart(NamedTuple):
+    """One block off ``/audio``: its headers, the mono L16 PCM, and when it arrived.
+
+    ``arrival_ms`` is the PC wall clock (``time.time()``, the clock ``recv_ts`` uses)
+    read right after the body's last byte, so ``arrival_ms − meta.age_ms`` bounds
+    the wall time of the block's last sample from above (network delay only adds).
+    """
+
+    meta: AudioPartMeta
+    pcm: bytes
+    arrival_ms: int
+
+
+class AudioReconnect(NamedTuple):
+    """Yielded by ``iter_audio_reconnecting`` before each re-open after a drop.
+
+    Timing anchored on the old connection must not carry over: the consumer resets
+    its anchor on this marker (and on any change of epoch).
+    """
+
+    reason: str
+
+
 class EdgeClient:
     """Connects to one Pi edge's ``/stream`` and ``/status``.
 
@@ -206,10 +233,11 @@ class EdgeClient:
                 raise EdgeUnavailable(
                     f"stream {url!r} returned HTTP {resp.status_code}"
                 )
-            # resp.raw is a urllib3 HTTPResponse (an io.IOBase that de-chunks on
-            # read); BufferedReader gives us readline()/read() with buffering so a
-            # single JPEG body can span many socket reads transparently.
-            reader = io.BufferedReader(resp.raw)
+            # resp.raw is a urllib3 HTTPResponse (de-chunks on read). _EagerReader, not a BufferedReader: urllib3 fills a buffer read only once
+            # that many bytes exist, so a BufferedReader held each part until enough of
+            # the NEXT had arrived — stamping recv_ts one or more frames late (200–400 ms
+            # at 5 fps, measured), which put the door mic's sound ahead of the picture.
+            reader = _EagerReader(resp.raw)
             while True:
                 block = _read_header_block(reader)
                 if block is None:
@@ -382,6 +410,131 @@ class EdgeClient:
             # only spaces out reconnects.
             time.sleep(random.uniform(0.0, backoff))
             backoff = min(backoff * 2.0, max_backoff)
+
+
+    def iter_audio(
+        self, epoch: "str | None" = None, from_seq: "int | None" = None
+    ) -> "Iterator[AudioPart]":
+        """Yield ``AudioPart``s off one long-lived ``GET /audio``.
+
+        Framed exactly like ``iter_stream`` (same boundary, Content-Length bodies),
+        with ``parse_audio_part_headers`` for the header block. With ``epoch`` and
+        ``from_seq`` the edge resumes from that sample if its ring still holds it.
+        Any transport failure, an odd-length body (not whole 16-bit samples), or a
+        corrupt header raises ``EdgeUnavailable``; so does a non-200 (the edge
+        answers 503 while its mic is down).
+        """
+        query = ""
+        if epoch is not None and from_seq is not None:
+            query = "?" + urlencode({"epoch": epoch, "from": int(from_seq)})
+        url = f"{self._base_url}/audio{query}"
+        try:
+            resp = requests.get(
+                url, stream=True, timeout=(self._connect_timeout, self._read_timeout)
+            )
+        except _TRANSPORT_ERRORS as exc:
+            raise EdgeUnavailable(f"failed to open audio {url!r}: {exc}") from exc
+        try:
+            if resp.status_code != 200:
+                raise EdgeUnavailable(f"audio {url!r} returned HTTP {resp.status_code}")
+            # The arrival stamp IS the audio's timing, so as for /stream the reader
+            # must never wait for bytes past this part (see _EagerReader).
+            reader = _EagerReader(resp.raw)
+            while True:
+                block = _read_header_block(reader)
+                if block is None:
+                    raise EdgeUnavailable(f"audio {url!r} closed by edge")
+                meta, length = parse_audio_part_headers(block)
+                if length % 2:
+                    raise WireParseError(f"audio body of {length} bytes is not whole samples")
+                pcm = _read_exact(reader, length)
+                yield AudioPart(meta, pcm, int(time.time() * 1000))
+        except EdgeUnavailable:
+            raise
+        except _TRANSPORT_ERRORS as exc:
+            raise EdgeUnavailable(f"audio {url!r} dropped or stalled: {exc}") from exc
+        except Exception as exc:
+            raise EdgeUnavailable(f"audio {url!r} corrupt: {exc}") from exc
+        finally:
+            resp.close()
+
+    def iter_audio_reconnecting(
+        self,
+        *,
+        stop: "threading.Event | None" = None,
+        initial_backoff: float = _DEFAULT_INITIAL_BACKOFF,
+        max_backoff: float = _DEFAULT_MAX_BACKOFF,
+    ) -> "Iterator[AudioPart | AudioReconnect]":
+        """Endlessly yield audio parts, re-opening ``/audio`` after any drop.
+
+        Each re-open asks to resume from the last epoch seen and the sample after
+        the last one received, so a short drop loses nothing the edge's ~10 s ring
+        still holds. An ``AudioReconnect`` marker is yielded before every re-open.
+        Backoff and jitter match ``iter_stream_reconnecting``; ``stop`` (when given)
+        ends the iterator at the next part or during a backoff wait.
+        """
+        backoff = initial_backoff
+        epoch: "str | None" = None
+        next_seq: "int | None" = None
+        while stop is None or not stop.is_set():
+            reason = "closed"
+            try:
+                for part in self.iter_audio(epoch, next_seq):
+                    backoff = initial_backoff
+                    epoch = part.meta.epoch
+                    next_seq = part.meta.seq + len(part.pcm) // 2
+                    yield part
+                    if stop is not None and stop.is_set():
+                        return
+            except EdgeUnavailable as exc:
+                reason = str(exc)
+            if stop is not None and stop.is_set():
+                return
+            yield AudioReconnect(reason)
+            delay = random.uniform(0.0, backoff)
+            if stop is not None:
+                if stop.wait(delay):
+                    return
+            else:
+                time.sleep(delay)
+            backoff = min(backoff * 2.0, max_backoff)
+
+
+class _EagerReader:
+    """``readline()`` / ``read(n)`` over a raw response that never reads ahead.
+
+    Each fill takes only the bytes already available (``read1``, else ``read`` up to
+    what is needed), so a caller that stamps a part's arrival right after its body is
+    not held until the next part arrives. Duck-types the ``BufferedReader`` methods
+    ``_read_header_block`` and ``_read_exact`` use.
+    """
+
+    def __init__(self, raw) -> None:
+        self._raw = raw
+        self._read1 = getattr(raw, "read1", None)
+        self._buf = b""
+
+    def _fill(self, want: int) -> bytes:
+        if self._read1 is not None:
+            return self._read1(max(want, 1))
+        return self._raw.read(max(want, 1))
+
+    def readline(self) -> bytes:
+        while b"\n" not in self._buf:
+            more = self._fill(256)
+            if not more:
+                line, self._buf = self._buf, b""
+                return line
+            self._buf += more
+        i = self._buf.index(b"\n") + 1
+        line, self._buf = self._buf[:i], self._buf[i:]
+        return line
+
+    def read(self, n: int) -> bytes:
+        if self._buf:
+            out, self._buf = self._buf[:n], self._buf[n:]
+            return out
+        return self._fill(n)[:n] if n > 0 else b""
 
 
 def _read_header_block(reader: "io.BufferedReader") -> "bytes | None":

@@ -29,6 +29,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from edge.actuators.drop_lock import PC, PERSON, DropLock, LockRefused
 from edge.actuators.gpio import GpioOutputs, GpioUnavailable
 from edge.actuators.servo import Servo, ServoUnavailable
+from edge.actuators.mic import MicCapture
 from edge.actuators.sound import SoundError, SoundPlayer
 from edge.capture.base import CaptureError, CaptureSource
 from edge.capture.factory import create_source
@@ -306,6 +307,7 @@ def create_app(
     gpio: "GpioOutputs | None" = None,
     sound: "SoundPlayer | None" = None,
     servo: "Servo | None" = None,
+    mic: "MicCapture | None" = None,
 ) -> Flask:
     """Build the Flask app.
 
@@ -342,6 +344,11 @@ def create_app(
     there is no ``aplay``). Tests inject one built on a fake runner. Either way the
     persisted ``sound_enabled`` switch is pushed into it here, and an app-owned default
     is closed at exit (stopping a clip mid-play) like ``gpio``.
+
+    ``mic`` is the microphone capture (``edge/actuators/mic.py``) behind ``GET /audio`` and
+    ``GET /api/mic``. Defaults to a real ``MicCapture``, app-owned: started only with the live
+    grabber (``start_grabber=True``, so tests never spawn ``arecord``) and stopped at exit.
+    An injected one is the caller's to start and stop.
 
     ``servo`` is the config UI's manual servo (``edge/actuators/servo.py``), owned and
     closed by the same rule.
@@ -512,6 +519,14 @@ def create_app(
     app.sound = sound
     if sound_owned:
         atexit.register(sound.close)
+
+    # The microphone. Same ownership rule; an owned default only runs with the live grabber.
+    mic_owned = mic is None
+    mic = mic if mic is not None else MicCapture()
+    app.mic = mic
+    if mic_owned and start_grabber:
+        mic.start()
+        atexit.register(mic.stop)
 
     # The manual servo. Same ownership rule again.
     servo_owned = servo is None
@@ -1072,6 +1087,60 @@ def create_app(
     # One clip per call; the compute sequences the alarm loop by asking for the next clip
     # once the previous one has ended. The Pi refuses overlap (409) and refuses every play
     # while its own switch is off (423), and holds no other policy.
+
+    @app.get("/audio")
+    def audio():
+        # Continuous multipart PCM, one part per ~200 ms block (see shared/wire.py). Optional
+        # ?epoch=E&from=N resumes from sample N of capture E (see MicCapture.open_reader);
+        # a non-integer `from` is a 400, an unknown epoch or negative `from` just means
+        # "live edge". The response ends when the epoch changes or the mic stops, and the
+        # client reconnects.
+        from_arg = request.args.get("from")
+        from_seq = None
+        if from_arg not in (None, ""):
+            try:
+                from_seq = int(from_arg)
+            except ValueError:
+                return jsonify(error="'from' must be an integer"), 400
+            if from_seq < 0:
+                from_seq = None
+        live_epoch, backlog, next_seq = mic.open_reader(request.args.get("epoch") or None, from_seq)
+        if live_epoch is None:
+            reason = mic.status()["last_error"] or "mic not capturing"
+            return jsonify(error=reason), 503
+
+        def part(block):
+            age_ms = round((time.monotonic() - block.mono_ts) * 1000)
+            head = wire.format_audio_part_headers(
+                wire.AudioPartMeta(live_epoch, block.seq, age_ms), len(block.pcm)
+            )
+            return head + block.pcm + b"\r\n"
+
+        def gen():
+            nonlocal next_seq
+            try:
+                for b in backlog:
+                    next_seq = b.seq + b.samples
+                    yield part(b)
+                while True:
+                    blocks = mic.wait_blocks(live_epoch, next_seq, timeout=1.0)
+                    if blocks is None:
+                        return
+                    for b in blocks:
+                        next_seq = b.seq + b.samples
+                        yield part(b)
+            except (GeneratorExit, OSError):
+                return
+
+        return Response(
+            gen(),
+            mimetype=f"multipart/x-mixed-replace; boundary={wire.BOUNDARY}",
+        )
+
+    @app.get("/api/mic")
+    def mic_state():
+        # {available, capturing, device, epoch, level_dbfs, last_error}.
+        return jsonify(mic.status())
 
     @app.get("/api/sound")
     def sound_state():

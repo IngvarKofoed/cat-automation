@@ -423,6 +423,7 @@
             <div id="soundList" class="btn-row"></div>
         </div>
         <p id="soundStatus" class="gpio-note"></p>
+        <p id="micStatus" class="gpio-note">Mic: …</p>
         <p class="gpio-note">Off here silences the speaker for everything, including the
             compute's foreign-cat alarm, and cuts a clip that is playing.</p>
     </div>
@@ -563,6 +564,7 @@
         const soundNote = document.getElementById('soundNote');
         const soundList = document.getElementById('soundList');
         const soundStatusEl = document.getElementById('soundStatus');
+        const micStatusEl = document.getElementById('micStatus');
         const nlNote = document.getElementById('nlNote');
         const nlEnabled = document.getElementById('nlEnabled');
         const nlChannel = document.getElementById('nlChannel');
@@ -1682,13 +1684,30 @@
             }
         });
 
+        // The microphone line: GET /api/mic's {available, capturing, level_dbfs, last_error}.
+        async function loadMic() {
+            try {
+                const res = await fetch('/api/mic');
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const m = await res.json();
+                if (m.capturing) {
+                    micStatusEl.textContent = 'Mic: capturing' + (m.level_dbfs === null
+                        ? '' : ` — peak ${m.level_dbfs.toFixed(0).replace('-', '\u2212')} dBFS`);
+                } else {
+                    micStatusEl.textContent = `Mic: down — ${m.last_error || (m.available ? 'not started' : 'no arecord on this host')}`;
+                }
+            } catch (err) {
+                micStatusEl.textContent = `Mic: unavailable — ${err.message}`;
+            }
+        }
+
         // Poll the speaker while the page is visible, so a clip the compute starts (or a
         // clip ending) shows without a reload. Paused with the status poll when hidden.
         const SOUND_POLL_MS = 1500;
         let soundTimer = null;
         function startSoundPolling() {
             if (soundTimer) return;
-            soundTimer = setInterval(() => { if (!soundBusy) loadSound(); }, SOUND_POLL_MS);
+            soundTimer = setInterval(() => { if (!soundBusy) loadSound(); loadMic(); }, SOUND_POLL_MS);
         }
         function stopSoundPolling() {
             if (!soundTimer) return;
@@ -1934,6 +1953,7 @@
             // populate/select from (see populateNightLightChannels).
             loadGpio().then(loadNightLight);
             loadSound();
+            loadMic();
             loadServo();
             startStatusPolling();
             startSoundPolling();

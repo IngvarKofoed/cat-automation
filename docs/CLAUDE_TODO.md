@@ -17,3 +17,7 @@ is not a record of anything; `docs/changelog/` is. A line you add here is read a
   sounded at him through the vote itself. Fix by labelling his sits and rebuilding, or by not
   counting a still cat's near-identical frames as many votes. Surfaced by
   `2026-12-14-alarm-takeover-net-off`.
+- **Door mic gain and audio sync unchecked on catpi** — the *Capture* mixer is not yet lowered there (the
+  alarm flat-clips), and `AUDIO_OFFSET_MS` is 0 and untested; set the gain to about −3 dBFS alarm peak with
+  ALC off and `alsactl store`, and set the offset from a clap in view. Surfaced by
+  `2026-12-30-visit-clips-carry-sound`.

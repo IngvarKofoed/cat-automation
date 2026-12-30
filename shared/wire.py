@@ -192,18 +192,7 @@ def parse_part_headers(block: bytes) -> "tuple[StreamFrameMeta, int]":
     Unknown headers — including the boundary/``Content-Type`` framing lines — are
     ignored.
     """
-    headers: dict[str, str] = {}
-    for line in block.split(_CRLF):
-        if not line:
-            continue  # the terminating blank line (and any stray blanks)
-        try:
-            text = line.decode("latin-1")
-        except UnicodeDecodeError as exc:  # defensive: header bytes are ASCII
-            raise WireParseError(f"non-decodable header line: {line!r}") from exc
-        if ":" not in text:
-            continue  # the "--<boundary>" separator or a malformed non-header line
-        name, _, value = text.partition(":")
-        headers[name.strip().lower()] = value.strip()
+    headers = _header_dict(block)
 
     frame_id = _require_int(headers, HEADER_FRAME_ID)
     ts = _require_int(headers, HEADER_TIMESTAMP)
@@ -220,6 +209,95 @@ def parse_part_headers(block: bytes) -> "tuple[StreamFrameMeta, int]":
     area = _parse_float_default(headers.get(HEADER_AREA.lower()), HEADER_AREA, 0.0)
 
     return StreamFrameMeta(frame_id=frame_id, ts=ts, motion=motion, bbox=bbox, area=area), content_length
+
+
+def _header_dict(block: bytes) -> "dict[str, str]":
+    """Split a part's header block into a lower-cased ``{name: value}`` dict.
+
+    Lines without a colon (the ``--<boundary>`` separator) and blank lines are
+    skipped, so the same block layout serves frame and audio parts alike.
+    """
+    headers: dict[str, str] = {}
+    for line in block.split(_CRLF):
+        if not line:
+            continue  # the terminating blank line (and any stray blanks)
+        try:
+            text = line.decode("latin-1")
+        except UnicodeDecodeError as exc:  # defensive: header bytes are ASCII
+            raise WireParseError(f"non-decodable header line: {line!r}") from exc
+        if ":" not in text:
+            continue  # the "--<boundary>" separator or a malformed non-header line
+        name, _, value = text.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    return headers
+
+
+# --- /audio parts -----------------------------------------------------------
+# ``GET /audio`` is a long-lived ``multipart/x-mixed-replace`` response like
+# ``/stream``, framed by the same BOUNDARY, one part per ~200 ms block of mono
+# 16-bit little-endian PCM at AUDIO_RATE. Each part carries:
+#
+# - ``X-Audio-Epoch`` — a random id per capture start; sample indices restart at
+#   0 with each epoch, so ``(epoch, seq)`` is the identity of a sample.
+# - ``X-Audio-Seq`` — index of the block's FIRST sample within its epoch.
+# - ``X-Audio-Age-Ms`` — how long before the part was SENT its LAST sample was
+#   captured, on the Pi's monotonic clock. A duration, never a timestamp, so the
+#   compute times audio against its own clock with no clock sync: the wall time
+#   of the last sample is ``arrival − age`` (less network delay).
+HEADER_AUDIO_EPOCH = "X-Audio-Epoch"
+HEADER_AUDIO_SEQ = "X-Audio-Seq"
+HEADER_AUDIO_AGE_MS = "X-Audio-Age-Ms"
+AUDIO_RATE = 16000
+CONTENT_TYPE_L16 = "audio/L16;rate=16000;channels=1"
+
+
+class AudioPartMeta(NamedTuple):
+    """The per-part metadata of one ``/audio`` block (see the headers above)."""
+
+    epoch: str
+    seq: int
+    age_ms: int
+
+
+def format_audio_part_headers(meta: AudioPartMeta, content_length: int) -> bytes:
+    """Serialize one ``/audio`` part's header block (edge side), ending CRLF CRLF.
+
+    The PCM body and its trailing CRLF are the caller's to append, exactly as for
+    ``format_part_headers``.
+    """
+    epoch = str(meta.epoch)
+    if not epoch or any(c in epoch for c in "\r\n:"):
+        raise ValueError(f"invalid audio epoch {epoch!r}")
+    return (
+        b"--" + BOUNDARY.encode() + _CRLF
+        + HEADER_CONTENT_TYPE.encode() + b": " + CONTENT_TYPE_L16.encode() + _CRLF
+        + HEADER_CONTENT_LENGTH.encode() + b": " + str(int(content_length)).encode() + _CRLF
+        + HEADER_AUDIO_EPOCH.encode() + b": " + epoch.encode("latin-1") + _CRLF
+        + HEADER_AUDIO_SEQ.encode() + b": " + str(int(meta.seq)).encode() + _CRLF
+        + HEADER_AUDIO_AGE_MS.encode() + b": " + str(int(meta.age_ms)).encode() + _CRLF
+        + _CRLF
+    )
+
+
+def parse_audio_part_headers(block: bytes) -> "tuple[AudioPartMeta, int]":
+    """Parse an ``/audio`` part's header block (compute side) → ``(meta, length)``.
+
+    Every field is required: a missing epoch, or a missing / non-integer seq,
+    age or length, raises ``WireParseError`` (corruption → reconnect). A negative
+    seq or length is rejected too; a negative age (clock oddity) is clamped to 0.
+    """
+    headers = _header_dict(block)
+    epoch = headers.get(HEADER_AUDIO_EPOCH.lower())
+    if not epoch:
+        raise WireParseError(f"missing required header {HEADER_AUDIO_EPOCH!r}")
+    seq = _require_int(headers, HEADER_AUDIO_SEQ)
+    age_ms = _require_int(headers, HEADER_AUDIO_AGE_MS)
+    length = _require_int(headers, HEADER_CONTENT_LENGTH)
+    if seq < 0:
+        raise WireParseError(f"{HEADER_AUDIO_SEQ!r} must be >= 0, got {seq}")
+    if length < 0:
+        raise WireParseError(f"{HEADER_CONTENT_LENGTH!r} must be >= 0, got {length}")
+    return AudioPartMeta(epoch=epoch, seq=seq, age_ms=max(0, age_ms)), length
 
 
 def parse_status(obj: dict) -> StatusSnapshot:

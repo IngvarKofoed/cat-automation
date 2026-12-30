@@ -1507,3 +1507,116 @@ def test_a_camera_only_post_preserves_the_locked_white_balance(awb_app, config_p
     saved = json.loads(config_path.read_text())
     assert saved["awb_gains"] == [1.8, 2.2]
     assert saved["tuning_file"] == "imx708_noir.json"
+
+
+# --- /audio and /api/mic (docs/specs/2026-12-30-mic-sound-in-visit-videos.md) -----------
+
+
+def _mic_app(mic):
+    return create_app(source_factory=FakeCaptureSource, start_grabber=False, mic=mic)
+
+
+def _live_mic():
+    from edge.tests.test_mic import FakeProc, Popen, block, wait_until
+    from edge.actuators.mic import MicCapture
+
+    proc = FakeProc()
+    m = MicCapture(popen=Popen(proc), which=lambda _: "/usr/bin/arecord", device="hw:x")
+    m.start()
+    for _ in range(3):
+        proc.stdout.feed(block(100, 200))
+    assert wait_until(lambda: m._next_seq == 3 * 3200)
+    return m
+
+
+def _read_audio_parts(resp, n):
+    from shared import wire
+
+    buf = b""
+    parts = []
+    for chunk in resp.response:
+        buf += chunk
+        while True:
+            end = buf.find(b"\r\n\r\n")
+            if end < 0:
+                break
+            meta, length = wire.parse_audio_part_headers(buf[: end + 4])
+            total = end + 4 + length + 2
+            if len(buf) < total:
+                break
+            body = buf[end + 4 : end + 4 + length]
+            assert buf[end + 4 + length : total] == b"\r\n"
+            parts.append((meta, body))
+            buf = buf[total:]
+        if len(parts) >= n:
+            break
+    resp.close()
+    return parts
+
+
+def test_audio_streams_parts_with_wire_headers():
+    mic = _live_mic()
+    try:
+        resp = _mic_app(mic).test_client().get(f"/audio?epoch={mic.epoch}&from=0", buffered=False)
+        assert resp.status_code == 200
+        assert resp.mimetype == "multipart/x-mixed-replace"
+        parts = _read_audio_parts(resp, 3)
+        assert [m.seq for m, _ in parts] == [0, 3200, 6400]
+        for meta, body in parts:
+            assert meta.epoch == mic.epoch
+            assert len(body) % 2 == 0 and len(body) == 3200 * 2
+            assert meta.age_ms >= 0
+    finally:
+        mic.stop()
+
+
+def test_audio_live_edge_has_no_backlog_and_ends_when_mic_stops():
+    import threading
+
+    mic = _live_mic()
+    # The test client pulls the first chunk inside get(), so arm the stop before it.
+    threading.Timer(0.3, mic.stop).start()
+    resp = _mic_app(mic).test_client().get("/audio", buffered=False)
+    assert resp.status_code == 200
+    assert list(resp.response) == []  # nothing new, and the stream ends on stop
+    resp.close()
+
+
+def test_audio_bad_from_is_400():
+    mic = _live_mic()
+    try:
+        assert _mic_app(mic).test_client().get("/audio?from=abc").status_code == 400
+    finally:
+        mic.stop()
+
+
+def test_audio_503_when_mic_down():
+    from edge.actuators.mic import MicCapture
+    from edge.tests.test_mic import Popen
+
+    mic = MicCapture(popen=Popen(FileNotFoundError()), which=lambda _: None, retry_s=60)
+    mic.start()
+    try:
+        from edge.tests.test_mic import wait_until
+
+        assert wait_until(lambda: mic.status()["last_error"])
+        r = _mic_app(mic).test_client().get("/audio")
+        assert r.status_code == 503 and r.get_json() == {"error": "arecord not found"}
+    finally:
+        mic.stop()
+    # The app-owned default (not started in tests) is down too.
+    r = create_app(source_factory=FakeCaptureSource, start_grabber=False).test_client().get("/audio")
+    assert r.status_code == 503
+
+
+def test_api_mic_shape():
+    mic = _live_mic()
+    try:
+        body = _mic_app(mic).test_client().get("/api/mic").get_json()
+        assert set(body) == {"available", "capturing", "device", "epoch", "level_dbfs", "last_error"}
+        assert body["capturing"] is True and body["device"] == "hw:x" and body["epoch"] == mic.epoch
+        assert isinstance(body["level_dbfs"], float) and body["last_error"] is None
+    finally:
+        mic.stop()
+    body = create_app(source_factory=FakeCaptureSource, start_grabber=False).test_client().get("/api/mic").get_json()
+    assert body["capturing"] is False and body["epoch"] is None and body["level_dbfs"] is None

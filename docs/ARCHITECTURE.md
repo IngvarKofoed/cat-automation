@@ -43,7 +43,8 @@ These constraints from the concept shape every decision below:
 4. **Trusted LAN, stay local.** Everything runs on a trusted home network
    (firewall + protected Wi-Fi), so the prototype uses **no auth between
    components** and no user management; the system never sends camera imagery or
-   history off the LAN. (A visit clip the household downloads to a phone is theirs —
+   history off the LAN, and door sound is treated the same: kept only around visits, 48 h, on the PC.
+   (A visit clip the household downloads to a phone is theirs —
    it may go on to iCloud Photos, AirDrop or Messages.) The only outbound dependency
    is the push-notification service. (Auth is a
    revisit-if-it-ever-leaves-home decision, not an oversight.)
@@ -64,6 +65,7 @@ the clients that connect to it.** The Pi never dials out.
         │                                                 ▼            │
         │   ┌──────────────────── Pi web server ────────────────────┐  │
         │   │ Video stream  (GET /stream, MJPEG, continuous)        │  │
+        │   │ Audio stream  (GET /audio, PCM, continuous)           │  │
         │   │ Status/motion (GET /status; X-Motion on /stream)      │  │
         │   │ Control API   (POST lock/unlock, sound, light)        │  │
         │   │ Config UI     (clip, focus, fps, background)          │  │
@@ -125,7 +127,7 @@ The Pi holds **no ML models** and makes **no recognition decisions**.
 | **Decision engine** | The policy brain. Maps (identity, confidence, direction, context) → **intents** (allow / deny / deter / notify). Knows nothing about specific hardware. |
 | **Event store & state** | Durable record of cats, sightings, identifications, transitions, actions; derives current occupancy ("who's home"). |
 | **Notifier** | Turns notify intents into push notifications to the owner. |
-| **Dashboard + API (main UI)** | Two browser surfaces on the compute PC, split by audience. The **user dashboard** is the at-a-glance app: occupancy (who's home/out + when), the enter/leave timeline, and the foreign-cat log. The Activity card of a visit that **set the foreign-cat alarm off** carries a speaker mark (crossed out when it triggered but nothing played), and no feed filter hides it. The player's *Alarm* row is always there: blank for a visit with no alarm, otherwise one line of what the alarm did and what it took the cat for, with *Read more* opening the whole account in a popup inside the player (how long, how many clips, what the alarm took the cat for — and, for an alarm decided from the bridge start date on, how far into the visit and on how many frames it decided, and what the whole visit says when the two differ). A **visit bridges a cat sitting still**: two consecutive motion clusters are one visit when the last motion frame before the gap and the first after it carry overlapping (IoU ≥ 0.5) `yolo-serial` cat boxes ≥ 0.3, no new cat box appears after the gap, and the gap is at most 2 minutes. Computed on read, never saved, and only for gaps after a start date the app saves at its first launch of that build (`visit_bridge_since_ms`), so nothing earlier is regrouped; the feed, its counts, the alarm's vote and the alarm mark all read this one visit, while processing and tuning units (the annotation queue, the calendar, scorecards, the live-naming work units) keep the 2 s split. Any visit in the player can be **downloaded as a video**: `GET /api/clip` stitches every stored frame of the visit into an H.264 MP4 timed from each frame's `recv_ts` (so it runs as long as the visit did), encoded on request with `imageio-ffmpeg` — one at a time, at below-normal priority on bounded threads, killed if the phone leaves — and never stored. Its **Visits** page is the "how much" counterpart to that timeline — per-cat visit counts over trailing windows, day/night split, and share of the door's named traffic — counted off the same event feed, so the two can never name a visit differently. Each cat on it drills down to a **per-cat daily chart** over 30, 60 or 90 days (`GET /api/door-stats/daily`): one walk of that same feed counts every cat over 90 days and is kept in memory 10 minutes, keyed on the active model and threshold, and every day carries a state, so an unrecorded, partly recorded, expired, unnamed or uncounted day is marked rather than drawn as zero. Each line of the Visits page's *At the door* card drills down the same way: a **line chart** of that figure per day, served from the same cached count (which now also walks with no usable gallery, so *All movement* never waits on a model). *Cat visits* there is Our cats + Neighbours + Unknown cats, so it leaves out cat visits not yet named. The **admin workbench** is the operator console: review/correct identifications, work the annotation queue, switch operating mode, tune the motion gate, and build/promote models. Both are distinct from the Pi's camera-setup page. |
+| **Dashboard + API (main UI)** | Two browser surfaces on the compute PC, split by audience. The **user dashboard** is the at-a-glance app: occupancy (who's home/out + when), the enter/leave timeline, and the foreign-cat log. The Activity card of a visit that **set the foreign-cat alarm off** carries a speaker mark (crossed out when it triggered but nothing played), and no feed filter hides it. The player's *Alarm* row is always there: blank for a visit with no alarm, otherwise one line of what the alarm did and what it took the cat for, with *Read more* opening the whole account in a popup inside the player (how long, how many clips, what the alarm took the cat for — and, for an alarm decided from the bridge start date on, how far into the visit and on how many frames it decided, and what the whole visit says when the two differ). A **visit bridges a cat sitting still**: two consecutive motion clusters are one visit when the last motion frame before the gap and the first after it carry overlapping (IoU ≥ 0.5) `yolo-serial` cat boxes ≥ 0.3, no new cat box appears after the gap, and the gap is at most 2 minutes. Computed on read, never saved, and only for gaps after a start date the app saves at its first launch of that build (`visit_bridge_since_ms`), so nothing earlier is regrouped; the feed, its counts, the alarm's vote and the alarm mark all read this one visit, while processing and tuning units (the annotation queue, the calendar, scorecards, the live-naming work units) keep the 2 s split. Any visit in the player can be **downloaded as a video**: `GET /api/clip` stitches every stored frame of the visit into an H.264 MP4 timed from each frame's `recv_ts` (so it runs as long as the visit did), encoded on request with `imageio-ffmpeg` — one at a time, at below-normal priority on bounded threads, killed if the phone leaves — and never stored. The clip carries the visit's door sound as an AAC track: each saved chunk is placed by its own timestamp, not end to end, and a sit is held at its real length (up to the 2-minute bridge cap). Its **Visits** page is the "how much" counterpart to that timeline — per-cat visit counts over trailing windows, day/night split, and share of the door's named traffic — counted off the same event feed, so the two can never name a visit differently. Each cat on it drills down to a **per-cat daily chart** over 30, 60 or 90 days (`GET /api/door-stats/daily`): one walk of that same feed counts every cat over 90 days and is kept in memory 10 minutes, keyed on the active model and threshold, and every day carries a state, so an unrecorded, partly recorded, expired, unnamed or uncounted day is marked rather than drawn as zero. Each line of the Visits page's *At the door* card drills down the same way: a **line chart** of that figure per day, served from the same cached count (which now also walks with no usable gallery, so *All movement* never waits on a model). *Cat visits* there is Our cats + Neighbours + Unknown cats, so it leaves out cat visits not yet named. The **admin workbench** is the operator console: review/correct identifications, work the annotation queue, switch operating mode, tune the motion gate, and build/promote models. Both are distinct from the Pi's camera-setup page. |
 | **Dataset / annotation / training** | Store collected crops and their labels, serve the annotation queue, and run training jobs that (re)build the gallery/model and promote a new version. Enrollment of a new cat is a focused case of this. |
 | **Model store** | Versioned detection, embedding, and gallery artifacts served to the inference service. |
 
@@ -238,6 +240,18 @@ A simple web page for setting up the camera at install time and tuning it later:
 
 The UI shows a live preview so the rectangle, focus, and motion sensitivity can
 be dialed in visually. Settings persist on the Pi.
+
+### Audio stream (machine-facing)
+
+The door mic is captured by one `arecord` on the Pi, mixed to mono, and held in a ~10 s RAM
+ring; the Pi writes nothing to disk. `GET /audio` is a long-lived multipart response, like
+`/stream`: one part per ~200 ms block, body `audio/L16;rate=16000;channels=1`, with headers
+`X-Audio-Epoch`, `X-Audio-Seq` (index of the block's first sample) and `X-Audio-Age-Ms` (how long
+ago its last sample was captured, on the Pi's monotonic clock, so the PC needs no clock sync).
+A reconnect that passes the last `epoch` and `from` resumes from the ring; `503` while the mic is
+down. `GET /api/mic` → `{available, capturing, device, epoch, level_dbfs, last_error}` feeds one
+*Mic* line in the Config UI's Sound section. The header format is defined in `shared/wire.py`.
+What the PC keeps from this stream is in *Storage*.
 
 ### Control API (machine-facing)
 
@@ -539,7 +553,7 @@ anything on its own:
 Every connection is **initiated by the compute PC (and the config browser); the
 Pi only ever listens.** The Pi is a pure HTTP server and never dials out. This
 keeps it a self-contained, replaceable device and puts the brain in charge of
-when to connect. Four inbound surfaces:
+when to connect. Five inbound surfaces:
 
 - **Video stream (data plane).** The PC's stream client opens a single
   long-lived `GET /stream` to the Pi and holds it open. The Pi answers with
@@ -565,6 +579,11 @@ when to connect. Four inbound surfaces:
   - **Frame identity:** each streamed frame carries a monotonic timestamp / frame
     id (e.g. in its part headers) so the PC can order frames, account for drops,
     and keep event handling idempotent — rather than trusting arrival order alone.
+- **Audio stream (data plane).** The PC's audio client holds a long-lived `GET /audio` open
+  and reads the 16 kHz mono blocks as they arrive. Each block is timed from its
+  `X-Audio-Age-Ms` against one anchor per connection, so network jitter does not wobble the
+  timeline. On reconnect it resumes from the last epoch and sample index. Only the sound a visit
+  claims is kept (see *Storage*).
 - **Status / motion (data plane).** The PC polls the Pi's `GET /status` for a
   JSON snapshot of the latest frame's motion and camera health (`{frame_id, ts,
   motion, bbox, area, camera_ok, last_error, system}`) — the signal it uses to decide when
@@ -682,6 +701,15 @@ Stored relpaths (`frames.path`, `dataset_items.crop_path`) keep the separator of
 host that wrote them, because one store is shared by the compute PC's Windows and
 Linux installs. Every reader converts a path to the local separator before joining it,
 and the orphan sweep compares paths regardless of separator.
+
+**Door sound is a separate store, kept only where a visit claims it.** It lives in
+`<root>/audio/` as 5 s AAC-LC mono chunk files named by their start time, a sibling of `media/`
+and `dataset/`. It sits outside the frame byte cap and its eviction, and has no database table:
+the directory is the record. A chunk is kept if a visit claims it (a motion cluster as the feed
+groups it, cat or not, bridged as the feed bridges a sit); a chunk in a gap is kept only if the
+gap is within the bridge cap. A once-a-minute sweep deletes unclaimed chunks once detection has
+covered them, and every chunk older than 48 h. Admin Clear empties the folder; nothing else
+deletes it.
 
 **One table is a derived cache, not a record.** `calendar_days` memoizes the
 Motion-tuning calendar's per-day frame, event and sweep-coverage counts, because
@@ -842,7 +870,7 @@ outbound-internet dependency.
     open choices are which backend to build first and the hardware itself;
     IR/low-light capability matters for night operation.
   - Runs a small set of services under `systemd`: capture + clip + motion gate,
-    and the web server (Video stream + Control API + Config UI). **No ML
+    and the web server (Video stream, Audio stream, Control API + Config UI). **No ML
     runtime.**
   - GPIO drives the optional lock relay/servo, speaker, and light.
   - **Audio device (host-local).** Pi OS makes card 0 (HDMI) ALSA's default; with no
@@ -854,6 +882,11 @@ outbound-internet dependency.
     (find the name with `aplay -l`). `plughw`, not `hw`, so ALSA converts the format
     if the card needs it. Host config, like the `CAT_EDGE_GPIO=0` drop-in, so it is
     not in the repo's unit file.
+    The mic reads from the same card through the same drop-in:
+    `Environment=CAT_EDGE_ALSA_CAPTURE_DEVICE=plughw:CARD=wm8960soundcard,DEV=0` (unset, `arecord`
+    takes ALSA's default input). Set the *Capture* mixer by hand: lower it from 100 % until
+    *Test alarm* peaks around −3 dBFS on `GET /api/mic`, with the quiet-room level at least 20 dB
+    below that. Keep ALC off, or the heard-check loses its contrast, then `alsactl store`.
 - **NVIDIA PC (compute).**
   - Python vision stack (**decision:** PyTorch + an Ultralytics/YOLO detector +
     a re-ID/embedding model), GPU via CUDA.
@@ -877,7 +910,7 @@ outbound-internet dependency.
 | Frame transport | MJPEG over HTTP (`multipart/x-mixed-replace`) + `GET /frame` stills | PC connects to the Pi; one long-lived response streams the clipped ROI continuously (motion is a separate pulled signal — `GET /status` + per-part `X-Motion` headers); stills as JPEG, or PNG/WebP when lossless is needed. |
 | Storage | SQLite → Postgres if needed | Simple single-host start; clear growth path. |
 | Notifications | ntfy / Pushover / Telegram | Simple push to phone; only outbound dependency. |
-| Visit clip download | `imageio-ffmpeg` (its static ffmpeg + libx264, as a subprocess) | A pip dependency, so no hand-installed ffmpeg; H.264 MP4 plays on an iPhone as-is, and the concat demuxer carries each frame's own timing (OpenCV's `VideoWriter` can't, and its Linux wheels lack H.264). GPL binary — fine for a household install never distributed. |
+| Visit clip download | `imageio-ffmpeg` (its static ffmpeg, as a subprocess: libx264 for video, its native `aac` encoder for the door sound) | A pip dependency, so no hand-installed ffmpeg; H.264 MP4 plays on an iPhone as-is, and the concat demuxer carries each frame's own timing (OpenCV's `VideoWriter` can't, and its Linux wheels lack H.264). GPL binary — fine for a household install never distributed. |
 | Dashboard + annotation UI | FastAPI backend + a lightweight SPA (Svelte/React); SSE or polling for live status | Main compute-side web app: occupancy, timeline, foreign-cat log, annotation queue, mode + training controls. HTMX + server-rendered Jinja is the simpler Python-only alternative. |
 | Runtime | systemd (Pi), Docker Compose (PC) | Matches each host; easy restarts and updates. |
 
@@ -943,7 +976,10 @@ cat-automation/
 - **Security & privacy.** Prototype trust model: a single trusted home LAN behind
   the firewall and protected Wi-Fi, not exposed to the internet — so **no auth and
   no user management** between components in this phase. The system never sends
-  imagery or history off the LAN. A visit clip the household downloads to a phone is
+  imagery or history off the LAN. Door sound is the same: a visit's speech near the door is kept
+  48 h on the PC, wiped by Clear, and leaves the LAN only in a clip the household downloads.
+  `/audio` is open to any device on the LAN, like `/stream`, under the same no-auth model. A visit
+  clip the household downloads to a phone is
   theirs, and may reach iCloud Photos, AirDrop or Messages from there. Revisit auth only if the system is ever
   exposed beyond the home network.
 - **Observability.** Structured logs and saved clips for every uncertain or

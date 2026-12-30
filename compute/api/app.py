@@ -61,6 +61,7 @@ from compute.analysis.mog2 import MogAnalyzer
 from compute.analysis.runner import AnalysisManager
 from compute.analysis.suntimes import astral_available, night_classifier
 from compute.api import clip
+from compute.collection import audio_files
 from compute.collection.cleanup import CleanupManager
 from compute.collection.collector import CollectorManager
 from compute.collection.store import (
@@ -1214,6 +1215,18 @@ def create_app(
     collector_manager = CollectorManager(client, store)
     app.state.collector_manager = collector_manager
 
+    # The door-mic keeper (mic-sound-in-visit-videos spec): its own reader of the Pi's
+    # /audio, independent of the collector's start/stop — with ingest stopped no motion
+    # frames arrive, so it keeps nothing anyway. Live app only, like the collector wiring:
+    # a test app never opens a connection or walks the audio dir.
+    audio_keeper = None
+    if start_collector and hasattr(client, "iter_audio_reconnecting"):
+        from compute.collection.audio_keeper import AudioKeeper
+
+        audio_keeper = AudioKeeper(client, store)
+        audio_keeper.start()
+    app.state.audio_keeper = audio_keeper
+
     # Restore the persisted motion-only capture flag into memory WITHOUT starting the
     # collector or writing the store: a bare launch must never silently write (changelog
     # 28), and the collector still starts stopped unless ``autostart``. The operator's
@@ -1368,6 +1381,9 @@ def create_app(
         # never checkpoint.
         collector_manager.stop()
         collector_manager.join(timeout=5.0)
+        if audio_keeper is not None:
+            audio_keeper.stop()
+            audio_keeper.join(timeout=5.0)
         analysis_manager.stop_all()
         analysis_manager.join(timeout=10.0)
         training_manager.stop_all()
@@ -1531,6 +1547,15 @@ def create_app(
         # one boundary row with the current mode (stamped at the store's post-wipe latest
         # id). clear() can't do this itself: it doesn't know whether collection is running.
         deleted = store.clear()
+        # Kept sound goes with the frames: with every visit gone, no chunk has a visit
+        # left to claim it. The keeper also drops its RAM ring; with none running the
+        # dir is emptied directly.
+        if audio_keeper is not None:
+            audio_keeper.clear()
+        else:
+            from compute.collection.audio_keeper import clear_audio_dir
+
+            clear_audio_dir(audio_files.audio_root(store.media_root))
         if collector_manager.running:
             store.record_mode_change(collector_manager.current_motion_only)
         # The always-on workers' frame watermarks live in that PRESERVED settings KV while
@@ -1857,7 +1882,14 @@ def create_app(
                 return Response(status_code=499)
             workdir = await run_in_threadpool(clip.make_workdir)
             try:
-                proc = await clip.start_encode_supervised(exe, modern, plan, workdir)
+                # The visit's kept sound: the chunk files the video's window overlaps
+                # (none → today's silent encode). A directory listing, so off the loop.
+                audio = await run_in_threadpool(
+                    audio_files.chunks_overlapping,
+                    audio_files.audio_root(store.media_root),
+                    *plan.window_ms,
+                )
+                proc = await clip.start_encode_supervised(exe, modern, plan, workdir, audio=audio)
             except clip.ClipError as exc:
                 raise HTTPException(status_code=502, detail=f"{_CLIP_FAILED}: {exc}.")
             # Counted from the REQUEST's start, not ffmpeg's: the timeout exists to answer

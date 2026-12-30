@@ -31,7 +31,8 @@ from dataclasses import dataclass
 
 from starlette.concurrency import run_in_threadpool
 
-from compute.collection.store import _VISIT_GAP_MS
+from compute.collection.audio_files import AUDIO_OFFSET_MS
+from compute.collection.store import _BRIDGE_MAX_GAP_MS, _VISIT_GAP_MS
 
 # Above this many frames a visit is THINNED (every k-th frame kept) rather than refused.
 # It bounds the encode, which must finish inside the phone's request: with +faststart
@@ -47,9 +48,13 @@ _CLIP_TIMEOUT_S = 45.0
 _POLL_S = 0.5
 
 # Per-frame duration bounds. The floor keeps a backwards `recv_ts` step (monotonic with id
-# is assumed, never enforced — changelog 278) from producing a zero or negative duration;
-# the ceiling is k × the visit gap, since no gap between consecutive frames of one visit
-# exceeds `_VISIT_GAP_MS`, so none between kept frames exceeds k times that.
+# is assumed, never enforced — changelog 278) from producing a zero or negative duration.
+# The ceiling is max(k × the visit gap, the bridge cap): a gap INSIDE a visit is either a
+# thinning stride (k frames' worth, each under `_VISIT_GAP_MS`) or a bridged sit, where
+# motion-only storage kept no frames for up to `_BRIDGE_MAX_GAP_MS`. A sit is held at its
+# real length so the clip runs wall time and the sound, placed by wall-clock timestamp,
+# stays in sync after it. A held frame is one long-duration frame under `-fps_mode vfr`,
+# so it costs almost nothing to encode.
 _MIN_DURATION_S = 0.010
 _SINGLE_FRAME_S = 0.1
 
@@ -107,6 +112,13 @@ class ClipPlan:
     frames: "list[tuple[int, int, str]]"
     durations: "list[float]"
     step: int
+
+    @property
+    def window_ms(self) -> "tuple[int, int]":
+        """The wall-clock span the video runs, ``(first kept frame's recv_ts, that + the
+        summed holds)`` in epoch-ms — what the clip's sound is cut and placed against."""
+        t0 = int(self.frames[0][1])
+        return t0, t0 + round(sum(self.durations) * 1000)
 
     @property
     def rate_hint(self) -> int:
@@ -173,7 +185,7 @@ def plan_clip(frames: "list[tuple[int, int, str]]") -> ClipPlan:
     frame's ``recv_ts`` — so a gap (motion-only storage, an evicted frame) holds the
     previous frame for the gap instead of speeding the clip up. The last frame gets the
     median of the others (0.1 s on its own), then every duration is clamped to
-    [10 ms, k × the visit gap].
+    [10 ms, max(k × the visit gap, the bridge cap)].
     """
     if not frames:
         raise ValueError("plan_clip needs at least one frame")
@@ -187,7 +199,7 @@ def plan_clip(frames: "list[tuple[int, int, str]]") -> ClipPlan:
     ts = [f[1] for f in kept]
     gaps = [(ts[i + 1] - ts[i]) / 1000.0 for i in range(len(ts) - 1)]
     last = statistics.median(gaps) if gaps else _SINGLE_FRAME_S
-    ceiling = step * _VISIT_GAP_MS / 1000.0
+    ceiling = max(step * _VISIT_GAP_MS, _BRIDGE_MAX_GAP_MS) / 1000.0
     durations = [min(max(d, _MIN_DURATION_S), ceiling) for d in gaps + [last]]
     return ClipPlan(frames=list(kept), durations=durations, step=step)
 
@@ -241,7 +253,8 @@ def frame_size(path: str) -> "tuple[int, int]":
 
 def build_command(
     exe: str, list_path: str, out_path: str, size: "tuple[int, int]", modern: bool,
-    rate_hint: int,
+    rate_hint: int, audio: "list[tuple[int, str]] | None" = None,
+    window_ms: "tuple[int, int] | None" = None,
 ) -> "list[str]":
     """The ffmpeg argv: an H.264 MP4 an iPhone plays, on bounded threads.
 
@@ -262,19 +275,52 @@ def build_command(
       match — measured, High@L6.0 for a 1280x720 clip and L5.2 at 640x480, levels a
       phone's decoder may refuse — where ~10 fps at 720p is L3.1. It moves no timestamp.
     - ``+faststart`` moves the index to the front so Safari can start playing early.
+    - ``audio`` (``(start_ms, path)`` chunks, with ``window_ms`` the video's span): no
+      audio is ``-an``, the argv exactly as it was before sound existed. With chunks each is
+      an extra input, shifted to ``start_ms − window start + AUDIO_OFFSET_MS`` (``adelay``
+      forward, ``atrim`` for a chunk that began before the window), summed over a silent
+      16 kHz mono base cut to the window length. ``normalize=0`` because chunks never
+      overlap, so a plain sum is each chunk at its own level; the base is first so
+      ``duration=first`` ends the sound with the video.
     """
     width, height = size
+    audio_in: "list[str]" = []
+    if audio:
+        t0, t1 = window_ms
+        win_s = (t1 - t0) / 1000.0
+        parts = [f"anullsrc=r=16000:cl=mono,atrim=duration={win_s:.3f}[s]"]
+        for i, (start_ms, path) in enumerate(audio):
+            audio_in += ["-i", path]
+            off = int(start_ms) - t0 + AUDIO_OFFSET_MS
+            if off >= 0:
+                parts.append(f"[{i + 1}:a]adelay={off}:all=1[a{i}]")
+            else:
+                parts.append(
+                    f"[{i + 1}:a]atrim=start={-off / 1000.0:.3f},asetpts=PTS-STARTPTS[a{i}]"
+                )
+        mix_in = "[s]" + "".join(f"[a{i}]" for i in range(len(audio)))
+        parts.append(
+            f"{mix_in}amix=inputs={len(audio) + 1}:normalize=0:duration=first,"
+            f"atrim=duration={win_s:.3f}[a]"
+        )
+        audio_args = [
+            "-filter_complex", ";".join(parts), "-map", "0:v", "-map", "[a]",
+            "-c:a", "aac", "-b:a", "48k", "-ac", "1",
+        ]
+    else:
+        audio_args = ["-an"]
     return [
         exe, "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
         "-filter_threads", "1",
         "-threads", "1",
         "-f", "concat", "-safe", "0", "-i", list_path,
+        *audio_in,
         "-vf", f"scale={width}:{height}:out_range=tv",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
         "-threads", "2",
         "-x264-params", f"fps={int(rate_hint)}",
         "-movflags", "+faststart",
-        "-an",
+        *audio_args,
         *(("-fps_mode", "vfr") if modern else ("-vsync", "vfr")),
         out_path,
     ]
@@ -289,15 +335,22 @@ def output_path(workdir: str) -> str:
     return os.path.join(workdir, _OUTPUT_NAME)
 
 
-def start_encode(exe: str, modern: bool, plan: ClipPlan, workdir: str) -> subprocess.Popen:
+def start_encode(
+    exe: str, modern: bool, plan: ClipPlan, workdir: str,
+    audio: "list[tuple[int, str]] | None" = None,
+) -> subprocess.Popen:
     """Write the list and start ffmpeg on it at below-normal priority; returns the process.
+
+    ``audio`` is the door-mic chunks overlapping ``plan.window_ms`` (see
+    ``audio_files.chunks_overlapping``); none means a silent clip.
 
     stderr goes to a log FILE in ``workdir``, not a pipe: the route only polls the process,
     and an unread pipe would block ffmpeg once its buffer filled.
     """
     size = frame_size(plan.frames[0][2])
     list_path = os.path.join(workdir, _LIST_NAME)
-    cmd = build_command(exe, list_path, output_path(workdir), size, modern, plan.rate_hint)
+    cmd = build_command(exe, list_path, output_path(workdir), size, modern, plan.rate_hint,
+                        audio=audio, window_ms=plan.window_ms)
     # An OSError here (a full or unwritable temp dir; on Windows, antivirus blocking the
     # bundled binary) would otherwise reach the phone as a bare "HTTP 500".
     try:
@@ -309,7 +362,8 @@ def start_encode(exe: str, modern: bool, plan: ClipPlan, workdir: str) -> subpro
 
 
 async def start_encode_supervised(
-    exe: str, modern: bool, plan: ClipPlan, workdir: str
+    exe: str, modern: bool, plan: ClipPlan, workdir: str,
+    audio: "list[tuple[int, str]] | None" = None,
 ) -> subprocess.Popen:
     """``start_encode`` off the event loop, without ever losing the process it starts.
 
@@ -324,7 +378,7 @@ async def start_encode_supervised(
     kills and reaps what it started, then lets the cancellation through. Cancelled AGAIN
     meanwhile, it leaves a callback that kills the process whenever it appears.
     """
-    task = asyncio.ensure_future(run_in_threadpool(start_encode, exe, modern, plan, workdir))
+    task = asyncio.ensure_future(run_in_threadpool(start_encode, exe, modern, plan, workdir, audio))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:

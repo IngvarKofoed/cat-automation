@@ -129,8 +129,34 @@ def test_durations_are_clamped_against_a_backwards_step_and_an_absurd_gap():
     plan = clip.plan_clip(_rows([1000, 900, 1000, 60_000]))
     assert plan.durations[0] == pytest.approx(0.010)       # -100 ms → floor
     assert plan.durations[1] == pytest.approx(0.1)
-    assert plan.durations[2] == pytest.approx(2.0)         # 59 s → k × the 2 s visit gap
+    assert plan.durations[2] == pytest.approx(59.0)        # a bridged sit is held at its real length
 
+
+def test_a_gap_inside_a_visit_is_held_up_to_the_bridge_cap():
+    plan = clip.plan_clip(_rows([0, 100, 60_100, 60_200]))
+    assert plan.durations[1] == pytest.approx(60.0)        # a 60 s sit, held 60 s
+    plan = clip.plan_clip(_rows([0, 100, 400_100, 400_200]))
+    assert plan.durations[1] == pytest.approx(120.0)       # past the bridge cap: clamped
+
+
+def test_the_ceiling_with_a_thinned_step_is_never_below_the_bridge_cap(monkeypatch):
+    monkeypatch.setattr(clip, "_CLIP_MAX_FRAMES", 10)
+    stamps = [i * 100 for i in range(31)]
+    assert clip.plan_clip(_rows(stamps)).step == 4
+    monkeypatch.setattr(clip, "_VISIT_GAP_MS", 40_000)     # step 4 × 40 s = 160 s > cap
+    stamps = [0] + [i * 100 + 500_000 for i in range(30)]
+    plan = clip.plan_clip(_rows(stamps))
+    assert plan.durations[0] == pytest.approx(160.0)
+    monkeypatch.setattr(clip, "_VISIT_GAP_MS", 2000)
+    plan = clip.plan_clip(_rows(stamps))
+    assert plan.durations[0] == pytest.approx(120.0)       # max(4 × 2 s, 120 s)
+
+
+def test_window_ms_is_the_span_the_video_runs():
+    plan = clip.plan_clip(_rows([1000, 1100, 1250]))
+    # holds 0.1 + 0.15 + median(0.1, 0.15)=0.125
+    assert plan.window_ms == (1000, 1000 + round(sum(plan.durations) * 1000))
+    assert plan.window_ms[1] == 1375
 
 def test_a_long_visit_is_thinned_and_still_lasts_as_long(monkeypatch):
     monkeypatch.setattr(clip, "_CLIP_MAX_FRAMES", 10)
@@ -142,10 +168,11 @@ def test_a_long_visit_is_thinned_and_still_lasts_as_long(monkeypatch):
     assert [f[1] for f in plan.frames] == stamps[::4] + [stamps[-1]]
     assert plan.durations[:-2] == [pytest.approx(0.4)] * (len(plan.frames) - 2)
     assert plan.durations[-2] == pytest.approx(0.2)       # frame 28 → 30
-    # the ceiling scales with the stride: a 7 s hole between kept frames is held 8 s max
+    # a 7 s hole between kept frames is held at its real length (under the bridge cap)
     plan = clip.plan_clip(_rows([0, 100, 200, 300, 7300, 7400, 7500, 7600, 7700, 7800, 7900]))
     assert plan.step == 2
-    assert max(plan.durations) <= 2 * 2.0 + 1e-9
+    assert max(plan.durations) <= 120.0 + 1e-9             # max(2 × 2 s, bridge cap)
+    assert max(plan.durations) == pytest.approx(7.1)        # the hole is held at real length
 
 
 def test_a_thinned_clip_ends_on_the_visits_last_frame_within_the_cap(monkeypatch):
@@ -215,6 +242,46 @@ def test_threads_are_bounded_on_decoder_filter_and_encoder():
     assert cmd[cmd.index("-x264-params") + 1] == "fps=10"
     old = clip.build_command("ff", "l.txt", "o.mp4", (64, 48), modern=False, rate_hint=10)
     assert "-vsync" in old and "-fps_mode" not in old
+
+
+_NO_AUDIO_ARGV = [
+    "ff", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+    "-filter_threads", "1", "-threads", "1",
+    "-f", "concat", "-safe", "0", "-i", "l.txt",
+    "-vf", "scale=64:48:out_range=tv",
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+    "-threads", "2", "-x264-params", "fps=10", "-movflags", "+faststart", "-an",
+    "-fps_mode", "vfr", "o.mp4",
+]
+
+
+def test_no_audio_leaves_the_argv_exactly_as_it_was():
+    cmd = clip.build_command("ff", "l.txt", "o.mp4", (64, 48), modern=True, rate_hint=10)
+    assert cmd == _NO_AUDIO_ARGV
+    assert clip.build_command("ff", "l.txt", "o.mp4", (64, 48), True, 10, audio=[],
+                              window_ms=(0, 1000)) == _NO_AUDIO_ARGV
+    assert clip.build_command("ff", "l.txt", "o.mp4", (64, 48), True, 10, audio=None) == _NO_AUDIO_ARGV
+
+
+def test_chunks_become_inputs_delays_a_trim_a_silent_base_and_an_unnormalised_mix():
+    cmd = clip.build_command(
+        "ff", "l.txt", "o.mp4", (64, 48), True, 10,
+        audio=[(9_000, "/a/9000.m4a"), (12_000, "/a/12000.m4a")], window_ms=(10_000, 20_000),
+    )
+    assert "-an" not in cmd
+    ins = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-i"]
+    assert ins == ["l.txt", "/a/9000.m4a", "/a/12000.m4a"]       # video is input 0
+    graph = cmd[cmd.index("-filter_complex") + 1]
+    assert graph == (
+        "anullsrc=r=16000:cl=mono,atrim=duration=10.000[s];"
+        "[1:a]atrim=start=1.000,asetpts=PTS-STARTPTS[a0];"       # began 1 s before the window
+        "[2:a]adelay=2000:all=1[a1];"
+        "[s][a0][a1]amix=inputs=3:normalize=0:duration=first,atrim=duration=10.000[a]"
+    )
+    assert cmd[cmd.index("-map") + 1] == "0:v"
+    assert cmd[cmd.index("-map", cmd.index("-map") + 1) + 1] == "[a]"
+    assert cmd[cmd.index("-c:a") + 1] == "aac" and cmd[cmd.index("-ac") + 1] == "1"
+    assert "+faststart" in cmd
 
 
 # --- route refusals --------------------------------------------------------
@@ -317,7 +384,7 @@ def _fake_encoder(monkeypatch, tmp_path, script: str, start_delay: float = 0.0):
         workdirs.append(str(d))
         return str(d)
 
-    def start(exe, modern, plan, workdir):
+    def start(exe, modern, plan, workdir, audio=None):
         time.sleep(start_delay)
         with open(os.path.join(workdir, clip._LOG_NAME), "wb") as log:
             p = subprocess.Popen([sys.executable, "-c", script], stderr=log)
@@ -590,3 +657,89 @@ def test_a_visit_with_evicted_frames_holds_the_previous_frame(tmp_path):
     # frame 2 is held across the hole until frame 6: still real speed, not sped up
     assert pts[3] == pytest.approx(0.6, abs=0.002)
     assert pts[-1] == pytest.approx(0.9 + 0.1, abs=0.002)
+
+
+# --- the real encode, with sound ---------------------------------------------
+
+
+def _tone_chunk(exe: str, path: str, silence_s: float = 1.0) -> None:
+    """A 5 s mono 16 kHz AAC chunk: ``silence_s`` of silence, then a 1 kHz tone."""
+    subprocess.run(
+        [exe, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", f"sine=frequency=1000:sample_rate=16000:duration={5 - silence_s}",
+         "-af", f"adelay={int(silence_s * 1000)}:all=1,apad=whole_dur=5",
+         "-ac", "1", "-c:a", "aac", "-b:a", "32k", path],
+        check=True, timeout=60,
+    )
+
+
+def _pcm(exe: str, path: str) -> "np.ndarray":
+    raw = subprocess.run(
+        [exe, "-hide_banner", "-loglevel", "error", "-i", path, "-vn", "-f", "s16le",
+         "-ac", "1", "-ar", "16000", "-"],
+        capture_output=True, timeout=60, check=True,
+    ).stdout
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+
+
+def _onsets(pcm: "np.ndarray", thresh: float = 3000.0) -> "list[float]":
+    """Seconds at which sound starts: 10 ms windows crossing from quiet to loud."""
+    win = 160
+    n = len(pcm) // win
+    loud = np.abs(pcm[: n * win]).reshape(n, win).max(axis=1) > thresh
+    return [i * win / 16000 for i in range(n) if loud[i] and (i == 0 or not loud[i - 1])]
+
+
+def test_a_clip_carries_each_chunk_at_its_own_wall_clock_offset(tmp_path):
+    exe = _encoder_or_skip()
+    t0 = 1_780_000_000_000
+    stamps = [t0 + i * 100 for i in range(10)] + [t0 + 10_000 + i * 100 for i in range(5)]
+    jpgs = []
+    for i, ts in enumerate(stamps):
+        p = tmp_path / f"f{i}.jpg"
+        p.write_bytes(_jpeg(64, 48, shade=40 + i * 9))
+        jpgs.append((i + 1, ts, str(p)))
+    plan = clip.plan_clip(jpgs)
+    t_start, t_end = plan.window_ms
+    assert (t_start, t_end) == (t0, t0 + 10_000 + 400 + 100)
+    # chunk A started 1 s before the window (tone at window 0.0 s), chunk B 6 s in
+    # (tone at 7.0 s), a silent gap between them
+    a_start, b_start = t0 - 1000, t0 + 6000
+    a, b = tmp_path / f"{a_start}.m4a", tmp_path / f"{b_start}.m4a"
+    _tone_chunk(exe, str(a))
+    _tone_chunk(exe, str(b))
+    workdir = clip.make_workdir()
+    try:
+        proc = clip.start_encode(exe, True, plan, workdir,
+                                 audio=[(a_start, str(a)), (b_start, str(b))])
+        assert proc.wait(timeout=60) == 0, clip.stderr_tail(workdir)
+        out = clip.output_path(workdir)
+        info = subprocess.run([exe, "-hide_banner", "-i", out], capture_output=True,
+                              text=True, timeout=60).stderr
+        assert len(re.findall(r"Video: h264", info)) == 1
+        assert len(re.findall(r"Audio: aac", info)) == 1
+        m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", info)
+        dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        assert dur == pytest.approx((t_end - t_start) / 1000, abs=0.2)
+        onsets = _onsets(_pcm(exe, out))
+        # chunk A's tone is at 1.0 s in its file → exactly the window start (0.0 s); the
+        # trim leaves it starting loud at 0; chunk B's at 6.0 + 1.0 s
+        assert onsets and onsets[0] == pytest.approx(0.0, abs=0.05), onsets
+        assert any(o == pytest.approx(7.0, abs=0.05) for o in onsets), onsets
+        assert not any(1.0 < o < 6.9 for o in onsets), onsets      # silent between
+    finally:
+        clip.discard(None, workdir)
+
+
+def test_a_visit_with_no_sound_downloads_with_no_audio_stream(tmp_path):
+    exe = _encoder_or_skip()
+    store = _store(tmp_path)
+    t0 = 1_780_000_000_000
+    span = _visit(store, [t0 + i * 100 for i in range(6)])
+    r = _client(store).get("/api/clip", params={"start_id": span[0], "end_id": span[1]})
+    assert r.status_code == 200, r.text
+    out = tmp_path / "got.mp4"
+    out.write_bytes(r.content)
+    info = subprocess.run([exe, "-hide_banner", "-i", str(out)], capture_output=True,
+                          text=True, timeout=60).stderr
+    assert "Video: h264" in info and "Audio:" not in info

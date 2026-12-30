@@ -70,7 +70,11 @@ first — prove the hard thing before automating the door:
   door is untouched. The first actuator built is **sound**, and it is opt-in:
   with its switch On (off by default), a foreign cat at the door sets off an alarm
   through the Pi's speaker (see *Deterrence*). The alarm can also release a **drop
-  mechanism** at the door, if a switch on the Pi allows it. **Who's home** is shown, not acted on: a
+  mechanism** at the door, if a switch on the Pi allows it. The door's microphone records
+  continuously, but sound is kept only around visits (anything moving at the door, so speech
+  near the door is included), for 48 hours, on the PC. There is no mic switch: unplugging the
+  microphone is the off switch. Clear wipes the sound along with the frames, and no audio
+  leaves the LAN except in a visit clip the household downloads. **Who's home** is shown, not acted on: a
   best guess at whether each of our cats is in or out, which says when it may be wrong
   and which a person can correct.
 - **Later: act.** Once identification is trustworthy, lean on enter/leave
@@ -179,8 +183,8 @@ The compute PC serves **two** browser surfaces, split by audience:
   dark, and day by day over the last few months, and how much of the traffic could
   not be attributed to anyone. It shows
   status, events, and stored snapshots — not a live video feed — and any one visit
-  can be downloaded as a video to keep, which plays on an iPhone with nothing
-  installed.
+  can be downloaded as a video to keep, with the sound the door heard during it,
+  which plays on an iPhone with nothing installed.
 - **The admin workbench** — a separate management console where the household is
   taught and the system is tuned: reviewing and correcting identifications,
   annotating images, building and promoting models (see *How the system learns*),

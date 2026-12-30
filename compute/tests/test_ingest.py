@@ -35,9 +35,9 @@ from shared.wire import StreamFrameMeta
 class _FakeRaw(io.RawIOBase):
     """A minimal RawIOBase over fixed bytes, standing in for ``resp.raw``.
 
-    ``io.BufferedReader`` (which the client wraps ``resp.raw`` in) needs a
-    readable raw stream exposing ``readinto``; this is the smallest thing that
-    satisfies that so we can drive the parser off canned bytes.
+    The client's ``_EagerReader`` reads ``resp.raw`` through ``read1`` when it has
+    one, else ``read`` (``RawIOBase.read`` → ``readinto`` here); this is the smallest
+    thing that satisfies that so we can drive the parser off canned bytes.
     """
 
     def __init__(self, data: bytes) -> None:
@@ -306,3 +306,121 @@ def test_integration_status_and_stream(edge_server):
         assert isinstance(img, np.ndarray)
         assert img.ndim == 3  # decoded BGR
         break
+
+
+# --- Unit: /audio parsing + reconnect --------------------------------------
+
+
+def _audio_part(epoch: str, seq: int, age_ms: int, n_samples: int) -> bytes:
+    pcm = bytes(range(256)) * (2 * n_samples // 256) + b"\x00" * (2 * n_samples % 256)
+    return wire.format_audio_part_headers(wire.AudioPartMeta(epoch, seq, age_ms), len(pcm)) + pcm + b"\r\n"
+
+
+def test_iter_audio_parses_canned_multipart(monkeypatch):
+    from compute.ingest.client import AudioPart
+
+    data = _audio_part("e1", 0, 40, 3200) + _audio_part("e1", 3200, 35, 3200)
+    seen = {}
+
+    def fake_get(url, **kw):
+        seen["url"] = url
+        return _FakeResponse(data=data)
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    client = EdgeClient("http://pi")
+    gen = client.iter_audio()
+    a = next(gen)
+    b = next(gen)
+    assert isinstance(a, AudioPart)
+    assert seen["url"] == "http://pi/audio"
+    assert (a.meta.epoch, a.meta.seq, a.meta.age_ms, len(a.pcm)) == ("e1", 0, 40, 6400)
+    assert (b.meta.seq, b.meta.age_ms) == (3200, 35)
+    assert a.arrival_ms > 1_600_000_000_000
+    with pytest.raises(EdgeUnavailable):
+        next(gen)  # clean EOF → the edge closed the stream
+
+
+def test_iter_audio_503_raises_unavailable(monkeypatch):
+    monkeypatch.setattr(requests, "get", lambda url, **kw: _FakeResponse(status_code=503))
+    with pytest.raises(EdgeUnavailable):
+        next(EdgeClient("http://pi").iter_audio())
+
+
+def test_iter_audio_odd_body_is_corrupt(monkeypatch):
+    block = wire.format_audio_part_headers(wire.AudioPartMeta("e", 0, 0), 3) + b"abc\r\n"
+    monkeypatch.setattr(requests, "get", lambda url, **kw: _FakeResponse(data=block))
+    with pytest.raises(EdgeUnavailable):
+        next(EdgeClient("http://pi").iter_audio())
+
+
+def test_iter_audio_reconnecting_resumes_and_marks(monkeypatch):
+    import threading
+
+    from compute.ingest import client as client_mod
+    from compute.ingest.client import AudioPart, AudioReconnect
+
+    urls = []
+    bodies = [
+        _audio_part("ep", 0, 10, 3200) + _audio_part("ep", 3200, 10, 3200),
+        _audio_part("ep", 6400, 10, 3200),
+    ]
+
+    def fake_get(url, **kw):
+        urls.append(url)
+        return _FakeResponse(data=bodies[min(len(urls) - 1, len(bodies) - 1)])
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(client_mod.random, "uniform", lambda a, b: 0.0)
+    stop = threading.Event()
+    gen = EdgeClient("http://pi").iter_audio_reconnecting(stop=stop)
+    items = [next(gen) for _ in range(4)]
+    assert [type(i) for i in items] == [AudioPart, AudioPart, AudioReconnect, AudioPart]
+    assert urls[0] == "http://pi/audio"
+    # The re-open resumes from the last epoch and the sample after the last received.
+    assert urls[1] == "http://pi/audio?epoch=ep&from=6400"
+    assert items[3].meta.seq == 6400
+    stop.set()
+    assert list(gen) in ([], [AudioReconnect(items[2].reason)])
+
+
+class _SegmentRaw(io.RawIOBase):
+    """Serves fixed segments as they "arrive"; asking past them would block on a real
+    socket, so it raises instead."""
+
+    def __init__(self, segments):
+        super().__init__()
+        self._segs = list(segments)
+
+    def readable(self):
+        return True
+
+    def read1(self, n=-1):
+        if not self._segs:
+            raise AssertionError("read past the available bytes (would block)")
+        seg = self._segs[0]
+        out, rest = seg[:n], seg[n:]
+        if rest:
+            self._segs[0] = rest
+        else:
+            self._segs.pop(0)
+        return out
+
+    def readinto(self, b):
+        data = self.read1(len(b))
+        b[: len(data)] = data
+        return len(data)
+
+
+def test_iter_audio_yields_a_part_without_waiting_for_the_next(monkeypatch):
+    # The arrival stamp is the timing: a part must be yielded with only its own bytes
+    # read, or it would be stamped when the next part (200 ms later) arrives.
+    part = _audio_part("e", 0, 0, 3200)
+
+    class _Resp(_FakeResponse):
+        def __init__(self):
+            super().__init__()
+            self.raw = _SegmentRaw([part])
+
+    monkeypatch.setattr(requests, "get", lambda url, **kw: _Resp())
+    first = next(EdgeClient("http://pi").iter_audio())
+    assert len(first.pcm) == 6400

@@ -1430,6 +1430,12 @@ class Store:
         return out
 
     @property
+    def media_root(self) -> str:
+        """Root dir of the rolling frame media (``<root>/media``). The door-mic's
+        ``audio/`` dir is its sibling (``compute.collection.audio_files.audio_root``)."""
+        return self._media_root
+
+    @property
     def dataset_root(self) -> str:
         """Root dir for durable annotation crops (sibling of ``media/``).
 
@@ -2544,6 +2550,21 @@ class Store:
                 "SELECT recv_ts FROM frames WHERE id = ?", (int(frame_id),)
             ).fetchone()
         return int(row[0]) if row is not None else None
+
+    def motion_recv_ts_between(self, t0_ms: int, t1_ms: int) -> "list[int]":
+        """``recv_ts`` of every MOTION frame with ``t0 <= recv_ts <= t1``, ascending.
+
+        The audio keeper's capture decision reads the motion clusters around a 5 s
+        chunk with this: a bounded range seek on ``idx_frames_motion_recv`` that
+        touches only ``recv_ts``.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT recv_ts FROM frames WHERE motion = 1 AND recv_ts BETWEEN ? AND ?"
+                " ORDER BY recv_ts",
+                (int(t0_ms), int(t1_ms)),
+            ).fetchall()
+        return [int(r[0]) for r in rows]
 
     def sample_frames(
         self, since_id: "int | None", until_id: "int | None", count: int,

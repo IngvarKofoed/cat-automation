@@ -373,3 +373,61 @@ def test_format_part_headers_matches_edge_build_part_motion_active():
 def test_module_exposes_boundary_constant():
     # Both the mimetype and the "--<token>" separator must source this one value.
     assert wire.BOUNDARY == "frame"
+
+
+# --- /audio parts -----------------------------------------------------------
+
+
+def test_audio_part_roundtrip():
+    meta = wire.AudioPartMeta(epoch="a1b2c3", seq=48000, age_ms=37)
+    block = wire.format_audio_part_headers(meta, 6400)
+    assert block.startswith(b"--" + BOUNDARY.encode() + b"\r\n")
+    assert block.endswith(b"\r\n\r\n")
+    assert b"Content-Type: " + wire.CONTENT_TYPE_L16.encode() in block
+    parsed, length = wire.parse_audio_part_headers(block)
+    assert parsed == meta
+    assert length == 6400
+
+
+def test_audio_part_negative_age_clamped_to_zero():
+    block = (
+        b"--frame\r\nContent-Length: 2\r\nX-Audio-Epoch: e\r\n"
+        b"X-Audio-Seq: 0\r\nX-Audio-Age-Ms: -5\r\n\r\n"
+    )
+    meta, _ = wire.parse_audio_part_headers(block)
+    assert meta.age_ms == 0
+
+
+@pytest.mark.parametrize(
+    "drop_or_replace",
+    [
+        ("X-Audio-Epoch", None),
+        ("X-Audio-Seq", None),
+        ("X-Audio-Age-Ms", None),
+        ("Content-Length", None),
+        ("X-Audio-Seq", "12.5"),
+        ("X-Audio-Seq", "abc"),
+        ("X-Audio-Seq", "-1"),
+        ("X-Audio-Age-Ms", "soon"),
+    ],
+)
+def test_audio_part_missing_or_invalid_rejected(drop_or_replace):
+    name, value = drop_or_replace
+    fields = {
+        "Content-Length": "2",
+        "X-Audio-Epoch": "e",
+        "X-Audio-Seq": "0",
+        "X-Audio-Age-Ms": "10",
+    }
+    if value is None:
+        del fields[name]
+    else:
+        fields[name] = value
+    block = b"--frame\r\n" + b"".join(f"{k}: {v}\r\n".encode() for k, v in fields.items()) + b"\r\n"
+    with pytest.raises(WireParseError):
+        wire.parse_audio_part_headers(block)
+
+
+def test_audio_epoch_with_newline_refused_on_format():
+    with pytest.raises(ValueError):
+        wire.format_audio_part_headers(wire.AudioPartMeta("a\r\nX: 1", 0, 0), 0)
